@@ -61,6 +61,7 @@ pub mod framewarp;
 pub mod rr;
 pub mod rrraw;
 pub mod rrhit;
+pub mod rrdecode;
 pub(crate) mod mip_bias;
 pub mod ffx;
 pub mod fsr;
