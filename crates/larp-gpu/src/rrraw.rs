@@ -6,6 +6,8 @@
 //! consumed by any pass. Phase 1 re-hosts the raw pipeline (shader emit,
 //! pipeline siblings, draw tokens, DLSS guides) on Vodka's packed-RR model.
 
+use crate::resource::HostTexture;
+
 pub(crate) mod distance;
 pub(crate) mod energy;
 pub(crate) mod hit;
@@ -18,6 +20,15 @@ pub mod state;
 // `Buffer::whole`). Gaps listed in the performance log; declared once ported.
 
 pub use state::{ArmReport, TitleMode};
+
+/// A raw reflection binding lies in shared pool memory (larp-more-better
+/// v0.8.1, GPL-3.0-or-later).
+pub(super) const SHARED_BINDING: &str = "a raw reflection binding lies in shared pool memory";
+
+/// Refuses a binding whose host copy lies in the alias pool's shared heap.
+pub(super) fn require_own(copy: &HostTexture) -> Result<(), &'static str> {
+    if copy.pooled() { Err(SHARED_BINDING) } else { Ok(()) }
+}
 
 /// Whether `LARP_RR_RAW` asks for an armed boot (`1` or `arm`).
 pub fn requested() -> bool {
