@@ -2146,6 +2146,18 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
         return code;
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
+    // The raw chain asks this evaluate to read its colour and needs to hear
+    // how it ended, once (larp-more-better v0.8.1, GPL-3.0-or-later).
+    let raw_eval = crate::rrraw::begin_eval(true);
+    let mut raw_exit =
+        RawExit::new(raw_eval != crate::rrraw::state::Eval::STOCK, crate::rrraw::evaluated);
+    raw_exit.boot = crate::rrraw::state::boot_mode()
+        .then(crate::rrraw::state::boot_frame)
+        .flatten()
+        .filter(|_| raw_eval != crate::rrraw::state::Eval::STOCK);
+    let raw_reset = raw_exit.boot.is_some() && crate::rrraw::state::boot_eval_reset();
+    let reset = reset || raw_eval.reset || raw_reset;
+    let mut rr_ran = false;
     let mut evaluated_reset = None;
     let mut ran = false;
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
@@ -2232,6 +2244,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                 state.after_foreign(list);
                 list.hold(Box::new(feature));
                 evaluated_reset = result.map_err(crate::rr::eval_failed).ok();
+                rr_ran = evaluated_reset.is_some();
                 if evaluated_reset.is_some() {
                     let keep = keep_sr_with_rr();
                     if keep != Some(true) && release_idle(&ctx.feature, |idle| {
@@ -2338,8 +2351,21 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                     vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
                 },
             );
+            // The raw chain's boot frame hears of this evaluate once its
+            // submission is signalled (larp-more-better v0.8.1,
+            // GPL-3.0-or-later); the consumer checks the fence first.
+            if let Some(frame) = raw_exit.boot.take() {
+                let hit = crate::rrraw::replaces_hit();
+                let reconstructed = rr_ran;
+                list.after_signal(move |fence| {
+                    let submitted = fence.queue == crate::queues::GRAPHICS && fence.value != u64::MAX;
+                    crate::rrraw::state::boot_evaluated(frame, hit && submitted, reconstructed && submitted, submitted);
+                });
+            }
         }
     });
+    let _ = raw_exit.report(evaluated_reset.map(|_| rr_ran));
+    drop(raw_exit);
     if !ran {
         SKIPPED.fetch_add(1, Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -2356,6 +2382,36 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
     } else {
         crate::dlssfg::missed_upscale(ran.then_some(title_list));
         FFX_ERROR
+    }
+}
+
+/// The raw chain's report of one upscaler evaluate, owed exactly once
+/// (ported from larp-more-better v0.8.1, GPL-3.0-or-later).
+struct RawExit {
+    owed: bool,
+    boot: Option<crate::rrraw::state::BootFrame>,
+    report: fn(Option<bool>) -> bool,
+}
+
+impl RawExit {
+    fn new(owed: bool, report: fn(Option<bool>) -> bool) -> Self {
+        Self { owed, boot: None, report }
+    }
+
+    fn report(&mut self, reconstructed: Option<bool>) -> bool {
+        self.owed = false;
+        (self.report)(reconstructed)
+    }
+}
+
+impl Drop for RawExit {
+    fn drop(&mut self) {
+        if let Some(frame) = self.boot.take() {
+            crate::rrraw::state::boot_evaluated(frame, false, false, false);
+        }
+        if self.owed {
+            (self.report)(None);
+        }
     }
 }
 
