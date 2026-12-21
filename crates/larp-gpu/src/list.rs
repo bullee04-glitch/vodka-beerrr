@@ -3403,7 +3403,7 @@ pub(crate) fn thin_submitted(lists: &[This], graphics: bool) -> Vec<This> {
     thin::submitted(lists, graphics)
 }
 
-pub(crate) use thin::defer_rr_evaluate;
+pub(crate) use thin::{defer_rr_evaluate, is_front as is_deferred_front};
 
 /// Before the title rewrites a global block's table (the caller lets one
 /// rewrite run at a time): while the returned guard lives, the persistent

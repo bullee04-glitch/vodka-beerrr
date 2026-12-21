@@ -1296,8 +1296,10 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale = format_args!("{}x{}", ctx.max_upscale[0], ctx.max_upscale[1]),
         "upscaler: the title made its FidelityFX context"
     );
+    // Reference-counted (as larp-more-better v0.8.1 has it) so a deferred
+    // Beer RR evaluate can hold the context past the recording.
     // SAFETY: the title's slot for the context.
-    unsafe { context.write(Box::into_raw(Box::new(ctx)).cast()) };
+    unsafe { context.write(Arc::into_raw(Arc::new(ctx)).cast_mut().cast()) };
     code
 }
 
@@ -1311,8 +1313,9 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     if ctx.is_null() {
         return FFX_PARAMETER;
     }
-    // SAFETY: made by `create_context`; the title destroys it once.
-    drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
+    // SAFETY: made by `create_context` (one Arc reference the title owns);
+    // the title destroys it once, any deferred evaluate's is already gone.
+    drop(unsafe { Arc::from_raw(ctx.cast::<Context>()) });
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
@@ -1972,7 +1975,6 @@ fn reactive_input<T, F: Fn(u32, u32)>(
 /// dispatch ([`crate::fsr::dispatch`]), else DLSS evaluated where the
 /// title's list stands.
 pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u32 {
-    let _zone = larp_tracy::zone!("upscaler: evaluate");
     if context.is_null() || desc.is_null() {
         return FFX_PARAMETER;
     }
@@ -1988,13 +1990,38 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     // SAFETY: made by `create_context`, alive until the title destroys it.
     let ctx = unsafe { &*ctx.cast::<Context>() };
     let title_list = read::<usize>(desc, 0x10) as This;
-    // VODKA GAP (Beer RR, larp-more-better v0.8.1): when this dispatch records
-    // on a deferred thin front, LMB stores the call in an RR_EVALUATE tail
-    // (`crate::list::defer_rr_evaluate`, ported) so it runs after the preceding
-    // producer lists are submitted. That replay needs an owned context (LMB
-    // takes an Arc; Vodka's is Box-owned by the title, `destroy_context`), the
-    // copied description, and `dlssfg::TitleFrameInputs` capture/replay, which
-    // Vodka has not ported. Until then the evaluate stays inline on `title_list`.
+    // Beer RR: on a deferred thin front, the evaluate goes into an
+    // RR_EVALUATE tail that runs after the preceding producer lists are
+    // submitted (larp-more-better v0.8.1, GPL-3.0-or-later).
+    if crate::rrraw::beer_boot()
+        && crate::rrraw::state::boot_surfaces()
+        && crate::list::is_deferred_front(title_list)
+    {
+        // The tail owns a reference of the context (the title keeps its
+        // own until destroy_context) and a copy of the description.
+        let owned = unsafe {
+            std::sync::Arc::increment_strong_count(ctx as *const Context);
+            std::sync::Arc::from_raw(ctx)
+        };
+        let description = unsafe { desc.cast::<[u8; 0x1b0]>().read_unaligned() };
+        let resources = [0x18, 0x48, 0x78, 0xA8, 0x138, MASK_OFFSET]
+            .map(|offset| read::<usize>(desc, offset) as This);
+        let accepted = crate::list::defer_rr_evaluate(title_list, &resources, move |back| {
+            crate::list::with_state(back, |list, _| list.hold(Box::new(owned.clone())));
+            let result = dispatch_recorded(&owned, description.as_ptr(), back);
+            if result != FFX_OK {
+                crate::host::fail(format_args!("deferred Beer RR evaluation failed ({result})"));
+            }
+        });
+        return if accepted { FFX_OK } else { FFX_PARAMETER };
+    }
+    dispatch_recorded(ctx, desc, title_list)
+}
+
+/// The recording of one upscaler dispatch (the raw Beer RR path may replay it
+/// from an RR_EVALUATE tail, on the submitted list `back`).
+fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
+    let _zone = larp_tracy::zone!("upscaler: evaluate");
     // `FfxApiResource`: the resource first, 0x30 bytes each.
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
     let (color, depth, vectors, exposure, out) =
