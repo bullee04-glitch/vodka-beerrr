@@ -7,6 +7,7 @@
 //! pipeline siblings, draw tokens, DLSS guides) on Vodka's packed-RR model.
 
 pub(crate) mod energy;
+pub(crate) mod hit;
 pub mod state;
 
 pub use state::{ArmReport, TitleMode};

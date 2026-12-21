@@ -1050,6 +1050,13 @@ pub(crate) fn started() -> u64 {
     STARTED.load(Ordering::Acquire)
 }
 
+/// The value `queue`'s fence has reached (0 without a host device), for the
+/// Beer RR raw chain's stamp rings (from larp-more-better v0.8.1,
+/// GPL-3.0-or-later).
+pub(crate) fn capture_completed(queue: usize) -> u64 {
+    host().map_or(0, |h| unsafe { h.fences[queue].GetCompletedValue() })
+}
+
 /// `LARP_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are
 /// logged as they are made and as they go ([`note_buffer`], [`note_texture`]).
 fn notes_on() -> bool {

@@ -1,3 +1,4 @@
+#![allow(dead_code)] // Phase 1b: the raw chain is not wired into the passes yet.
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;

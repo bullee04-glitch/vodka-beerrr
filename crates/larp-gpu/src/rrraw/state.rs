@@ -370,6 +370,15 @@ fn preparing_for(requested: bool, armed: bool, arm_decided: bool) -> bool {
     requested && (armed || !arm_decided)
 }
 
+/// The recorded evaluate may have started before the previous present:
+/// associates the stamp readback with the app frame the command list
+/// actually entered (larp-more-better v0.8.1, GPL-3.0-or-later).
+/// Adaptation: the Beer frame books this maps through land with the Chain
+/// port in a later Phase 1 step, so the serial is returned as recorded.
+pub(crate) fn submitted_stamp_serial(serial: u64) -> u64 {
+    serial
+}
+
 fn keep_refused_line(asked: &str, why: KeepError, used: u16) -> String {
     let asked: String = asked.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
     format!("LARP_RR_RAW_KEEP_REFUSED asked={asked} reason={why} keep={used:03x}")
