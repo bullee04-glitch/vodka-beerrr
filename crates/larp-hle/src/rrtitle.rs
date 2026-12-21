@@ -11,6 +11,12 @@
 //! pipeline exists would blank the title's own reflection state with no
 //! replacement. Frame-hook/stub placement, probe rows and `route_picked`
 //! follow with the `rtultra` port in later Phase 1 steps.
+//!
+//! Check sites (LMB compares live or `title_code_before_tls`) are compared
+//! live first, then against the title's original bytes read from the image
+//! file: Vodka's own upscaler hooks patch some of that code before this
+//! runs, so a live mismatch there is expected and the on-disk bytes are the
+//! honest version check. A note line says which sites were live-patched.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -618,6 +624,53 @@ pub fn verify_at_boot(base: usize) {
     verify_mode(base, mode, crate::settings::applied());
 }
 
+/// One section of a PE image: virtual address, virtual size, file pointer, raw size.
+type Section = (u32, u32, u32, u32);
+
+/// The file offset of `rva` in an image with `sections`, if it lies in one.
+fn file_offset(sections: &[Section], rva: usize) -> Option<u64> {
+    let rva = u32::try_from(rva).ok()?;
+    sections.iter().find_map(|&(vaddr, vsize, rawptr, rawsize)| {
+        (rva >= vaddr && rva - vaddr < vsize.max(rawsize)).then(|| u64::from(rawptr) + u64::from(rva - vaddr))
+    })
+}
+
+/// The bytes at `rva` in the title image file `path`, as the image held them
+/// before any hook: the file's section table maps the address, then the
+/// asked range is read from it.
+fn original_at(path: &std::path::Path, rva: usize, len: usize) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut dos = [0u8; 0x40];
+    file.read_exact(&mut dos).ok()?;
+    let e_lfanew = u32::from_le_bytes(dos[0x3c..0x40].try_into().ok()?) as u64;
+    file.seek(SeekFrom::Start(e_lfanew)).ok()?;
+    let mut pe = [0u8; 4 + 20];
+    file.read_exact(&mut pe).ok()?;
+    let sections = u16::from_le_bytes(pe[6..8].try_into().ok()?) as usize;
+    let opt_size = u16::from_le_bytes(pe[20..22].try_into().ok()?) as u64;
+    file.seek(SeekFrom::Start(e_lfanew + 24 + opt_size)).ok()?;
+    let mut table = vec![0u8; sections * 40];
+    file.read_exact(&mut table).ok()?;
+    let sections: Vec<Section> = table
+        .chunks_exact(40)
+        .map(|s| {
+            let word = |at: usize| u32::from_le_bytes(s[at..at + 4].try_into().unwrap());
+            (word(12), word(8), word(20), word(16))
+        })
+        .collect();
+    let offset = file_offset(&sections, rva)?;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut bytes = vec![0u8; len];
+    file.read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// The image file this boot was mapped from (for the original-bytes check).
+fn image_file(base: usize) -> Option<std::path::PathBuf> {
+    crate::runtime::image_path(base)
+}
+
 fn verify_mode(base: usize, mode: TitleMode, settings_hooked: bool) {
     BASE.store(base, Relaxed);
     let sites = plan(mode);
@@ -627,6 +680,8 @@ fn verify_mode(base: usize, mode: TitleMode, settings_hooked: bool) {
     let outcome = match refusal(base, settings_hooked, reset_hooked) {
         Some(reason) => ArmOutcome::refused(reason),
         None => {
+            let path = image_file(base);
+            let mut notes: Vec<String> = Vec::new();
             // SAFETY: `base` is the mapped title image and no title thread
             // runs yet; the reads stay inside its sections (the site RVAs
             // were verified against the image file).
@@ -634,9 +689,25 @@ fn verify_mode(base: usize, mode: TitleMode, settings_hooked: bool) {
                 .iter()
                 .map(|s| {
                     let live = unsafe { std::slice::from_raw_parts((base + s.rva) as *const u8, s.expect.len()) };
-                    live == s.expect
+                    if live == s.expect {
+                        return true;
+                    }
+                    if s.place != Place::Check {
+                        return false;
+                    }
+                    let original = path.as_deref().and_then(|p| original_at(p, s.rva, s.expect.len()));
+                    let from_file = original.as_deref() == Some(s.expect);
+                    notes.push(format!(
+                        "LARP_RR_RAW_TITLE_NOTE site={} live_patched=1 disk_original={}",
+                        s.name,
+                        u8::from(from_file)
+                    ));
+                    from_file
                 })
                 .collect();
+            for note in &notes {
+                tracing::info!("{note}");
+            }
             dry_outcome(&sites, matched)
         }
     };
@@ -773,6 +844,16 @@ mod tests {
         assert_eq!(backend_for(Some(larp_gpu::dlss::FSR), || true), Err("boot_upscaler_not_rr"));
         assert_eq!(backend_for(Some(larp_gpu::dlss::DLSS), || false), Err("rr_not_there"));
         assert_eq!(backend_for(Some(larp_gpu::dlss::DLSS), || true), Ok(()));
+    }
+
+    #[test]
+    fn file_offsets_follow_the_section_table() {
+        let sections = [(0x1000, 0x100, 0x400, 0x200), (0x5000, 0x10, 0x800, 0x10)];
+        assert_eq!(file_offset(&sections, 0x1000), Some(0x400));
+        assert_eq!(file_offset(&sections, 0x1040), Some(0x440));
+        assert_eq!(file_offset(&sections, 0x1100), Some(0x500));
+        assert_eq!(file_offset(&sections, 0x0fff), None);
+        assert_eq!(file_offset(&sections, 0x9000), None);
     }
 
     #[test]
