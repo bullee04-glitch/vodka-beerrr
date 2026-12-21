@@ -370,6 +370,14 @@ fn preparing_for(requested: bool, armed: bool, arm_decided: bool) -> bool {
     requested && (armed || !arm_decided)
 }
 
+/// The app frame id of the token with `serial` (larp-more-better v0.8.1,
+/// GPL-3.0-or-later). Adaptation: the Beer frame books this maps through
+/// land with the Chain port in a later Phase 1 step, so the serial itself
+/// is returned for now.
+pub(crate) fn stamp_serial(serial: u16) -> u64 {
+    u64::from(serial)
+}
+
 /// The recorded evaluate may have started before the previous present:
 /// associates the stamp readback with the app frame the command list
 /// actually entered (larp-more-better v0.8.1, GPL-3.0-or-later).

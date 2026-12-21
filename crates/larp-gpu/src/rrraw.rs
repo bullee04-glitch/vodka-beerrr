@@ -6,6 +6,7 @@
 //! consumed by any pass. Phase 1 re-hosts the raw pipeline (shader emit,
 //! pipeline siblings, draw tokens, DLSS guides) on Vodka's packed-RR model.
 
+pub(crate) mod distance;
 pub(crate) mod energy;
 pub(crate) mod hit;
 pub mod state;
