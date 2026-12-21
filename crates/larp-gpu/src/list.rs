@@ -3397,9 +3397,13 @@ pub(crate) fn thin_frame(now: std::time::Instant) {
 
 /// The lists to run for a submission of the title's `lists`: with calls
 /// written down, the lists of ours they were translated into (waited for).
-pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
-    thin::submitted(lists)
+/// `graphics`: the submission is on the graphics queue (Beer RR publishes
+/// its guide captures and prefix layouts for those tails).
+pub(crate) fn thin_submitted(lists: &[This], graphics: bool) -> Vec<This> {
+    thin::submitted(lists, graphics)
 }
+
+pub(crate) use thin::defer_rr_evaluate;
 
 /// Before the title rewrites a global block's table (the caller lets one
 /// rewrite run at a time): while the returned guard lives, the persistent

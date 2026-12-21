@@ -31,9 +31,9 @@ pub(crate) struct QueueDesc {
 
 /// The title reads the list type right after the header.
 #[repr(C)]
-struct Queue {
+pub(crate) struct Queue {
     object: Object,
-    kind: u32,
+    pub(crate) kind: u32,
     desc: QueueDesc,
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
@@ -246,7 +246,7 @@ fn guest_order<'a>(this: This) -> Option<std::sync::MutexGuard<'a, ()>> {
 /// queue.held or host.submitted while waiting for the remaining translators.
 pub(crate) struct ThinBatch<'a> {
     host: &'a crate::host::Host,
-    queue: &'a Queue,
+    pub(crate) queue: &'a Queue,
     order: Option<std::sync::MutexGuard<'a, ()>>,
     sent: usize,
 }
@@ -873,7 +873,8 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
                 batch = Some(call);
                 translated
             } else {
-                crate::list::thin_submitted(lists)
+                let graphics = this.is_null() || crate::queues::for_kind(queue(this).kind) == crate::queues::GRAPHICS;
+                crate::list::thin_submitted(lists, graphics)
             };
             &made[..]
         } else {

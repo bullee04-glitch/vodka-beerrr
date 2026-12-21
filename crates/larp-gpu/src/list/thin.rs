@@ -241,6 +241,9 @@ pub(super) struct Front {
     /// The bound pipeline dispatches into raw RR surface captures
     /// (larp-more-better v0.8.1, GPL-3.0-or-later).
     captures_surfaces: bool,
+    /// The list ends in a deferred RR evaluate: what follows it cannot be
+    /// translated before the lists before it are submitted.
+    deferred_rr: bool,
     /// COM objects (`Pipeline`, `Resource`, `Heap`, `Signature`, ...) referenced
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
@@ -304,6 +307,10 @@ impl Front {
                 // SAFETY: allocate_upload records each owned box exactly once.
                 unsafe { drop(Box::from_raw(args[0] as *mut Upload)) };
             }
+            if op == RR_EVALUATE {
+                // SAFETY: defer_rr_evaluate records one owned callback once.
+                unsafe { drop(Box::from_raw(args[0] as *mut RrEvaluate)) };
+            }
         }
         self.words.clear();
         self.clear_refs();
@@ -321,6 +328,7 @@ impl Front {
         self.unrecorded.clear();
         self.has_work = false;
         self.handed_any = false;
+        self.deferred_rr = false;
         self.closed = false;
         self.submitted = false;
         self.retain(pipeline);
@@ -1302,6 +1310,10 @@ static BACKS: [Mutex<Vec<usize>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::
 /// are made on.
 use crate::rrraw::guides::surfaces::{self, FrameKey};
 
+/// A foreign call recorded in a deferred tail, run once the lists before it
+/// have been submitted (larp-more-better v0.8.1, GPL-3.0-or-later).
+type RrEvaluate = Box<dyn FnOnce(This) + Send>;
+
 pub(crate) struct Recording {
     kind: u32,
     /// The render frame this recording belongs to (none: no raw boot), for
@@ -1427,6 +1439,48 @@ fn publish_surfaces(recording: &Recording, sequence: u64) {
     {
         surfaces::publish(key.submitted(sequence), captures);
     }
+}
+
+fn finish_rr_prefix(slots: &[Option<Arc<Recording>>], sequence: u64) {
+    for producer in slots.iter().flatten() {
+        producer.wait(true);
+        publish_surfaces(producer, sequence);
+    }
+}
+
+fn overlay_rr_prefix_layouts(back: This, layouts: &mut surfaces::PrefixLayouts) {
+    for host in super::host_lists_of(back) {
+        host.raw_surface_prefix_layouts(layouts);
+    }
+}
+
+/// Store the foreign call and all later commands in a tail that cannot be
+/// translated until the submitter has closed the preceding producer lists
+/// (larp-more-better v0.8.1, GPL-3.0-or-later).
+pub(crate) fn defer_rr_evaluate(this: This, resources: &[This], run: impl FnOnce(This) + Send + 'static) -> bool {
+    if !is_front(this) {
+        return false;
+    }
+    defer_rr_on_front(&mut locked_front(this), resources, Box::new(run))
+}
+
+fn defer_rr_on_front(front: &mut Front, resources: &[This], run: RrEvaluate) -> bool {
+    if front.closed || front.recording.is_none() {
+        return false;
+    }
+    front.hand_over();
+    front.deferred_rr = true;
+    for &resource in resources {
+        front.retain(resource);
+    }
+    front.put([RR_EVALUATE, Box::into_raw(Box::new(run)) as u64]);
+    true
+}
+
+fn release_rr_tail(front: &mut Front) {
+    front.deferred_rr = false;
+    front.hand_over();
+    front.clear_refs();
 }
 
 impl Recording {
@@ -2167,7 +2221,8 @@ impl crate::queue::ThinBatch<'_> {
     }
 
     pub(crate) fn translate(&mut self, lists: &[This]) -> Vec<This> {
-        submitted_prefix(lists, Some(|ready: &[This]| self.send_prefix(ready)))
+        let graphics = crate::queues::for_kind(self.queue.kind) == crate::queues::GRAPHICS;
+        submitted_prefix(lists, graphics, Some(|ready: &[This]| self.send_prefix(ready)))
     }
 }
 
@@ -2179,11 +2234,13 @@ impl crate::queue::ThinBatch<'_> {
 /// and inherit `ABOVE_NORMAL` priority on demand, promotes still-queued recordings
 /// largest-first to the front of [`READY`], wakes idle workers, and lets the
 /// submitting thread steal & translate queued work before waiting on in-flight lists.
-pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
-    submitted_prefix(lists, None::<fn(&[This])>)
+pub(crate) fn submitted(lists: &[This], graphics: bool) -> Vec<This> {
+    submitted_prefix(lists, graphics, None::<fn(&[This])>)
 }
 
-fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> Vec<This> {
+fn submitted_prefix(lists: &[This], graphics: bool, mut send: Option<impl FnOnce(&[This])>) -> Vec<This> {
+    let sequence = crate::queue::presented() + 1;
+    let mut rr_tails = Vec::new();
     let mut prefix = Prefix::default();
     let mut send_us = 0;
     let thin_t0 = std::time::Instant::now();
@@ -2227,6 +2284,9 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
         }
         front.close();
         front.submitted = true;
+        if front.deferred_rr {
+            rr_tails.push((slots.len(), l));
+        }
         if let Some(recording) = front.recording.clone() {
             if !recording.done() {
                 pending.push(recording.clone());
@@ -2327,15 +2387,36 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
     } else {
         None
     };
+    // Beer RR: a deferred tail runs only after the lists before it are
+    // submitted, its producer's guide captures published and the prefix
+    // layouts of the earlier lists collected (larp-more-better v0.8.1,
+    // GPL-3.0-or-later).
+    let mut published = 0;
+    for (index, title_list) in rr_tails {
+        if graphics {
+            finish_rr_prefix(&slots[published..index], sequence);
+            if let Some(recording) = &slots[index]
+                && let Some(key) = recording.surfaces
+            {
+                let key = key.submitted(sequence);
+                let mut layouts = surfaces::prefix_views(key);
+                if !layouts.is_empty() {
+                    for (slot, &list) in slots[..index].iter().zip(&out) {
+                        let back = slot.as_ref().map_or(list, |recording| recording.back());
+                        overlay_rr_prefix_layouts(back, &mut layouts);
+                    }
+                }
+                let _ = recording.rr_prefix.set((key, Arc::new(layouts)));
+            }
+        }
+        release_rr_tail(&mut locked_front(title_list));
+        if graphics {
+            finish_rr_prefix(&slots[index..=index], sequence);
+        }
+        published = index + 1;
+    }
     prefix.advance(&slots, &mut out, false);
     out.truncate(prefix.written);
-    // Beer RR: a producer's guide captures become visible to the frame's
-    // evaluate once its lists have translated (larp-more-better v0.8.1,
-    // GPL-3.0-or-later).
-    let sequence = crate::queue::presented() + 1;
-    for producer in slots.iter().flatten() {
-        publish_surfaces(producer, sequence);
-    }
     let total_us = (thin_t0.elapsed().as_micros() as u64).saturating_sub(send_us);
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
     if threshold != 0 && total_us >= threshold {
@@ -2617,6 +2698,7 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
+const RR_EVALUATE: u64 = after(19);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
 
@@ -3303,6 +3385,14 @@ fn translate_run<'a>(
 /// borrowed recording. Whether it closed the list.
 #[inline(never)]
 fn translate_call(list: This, op: u64, w: &[u64], recording: &Recording) -> bool {
+    if op == RR_EVALUATE {
+        // SAFETY: the front allocates one owned callback for this command.
+        let evaluate = unsafe { Box::from_raw(w[0] as *mut RrEvaluate) };
+        if !recording.abandoned.load(Acquire) {
+            evaluate(list);
+        }
+        return false;
+    }
     let n = w.first().map_or(0, |&n| n as usize);
     match op {
         RESET => {
@@ -3526,10 +3616,10 @@ mod scheduler_tests {
         let gap: This = (&raw mut *missing).cast_const().cast();
         let front: This = (&raw mut *translated).cast_const().cast();
         assert_eq!(
-            submitted(&[gap, direct_ptr, front, gap, std::ptr::null(), front]),
+            submitted(&[gap, direct_ptr, front, gap, std::ptr::null(), front], true),
             [direct_ptr, back_ptr, std::ptr::null(), back_ptr]
         );
-        assert!(submitted(&[gap]).is_empty());
+        assert!(submitted(&[gap], true).is_empty());
     }
 
     #[test]
@@ -3564,7 +3654,7 @@ mod scheduler_tests {
                 jobs[2].mark_empty_done();
                 flushed.unwrap();
             });
-            let all = submitted_prefix(&lists, Some(|prefix: &[This]| {
+            let all = submitted_prefix(&lists, true, Some(|prefix: &[This]| {
                 assert_eq!(prefix, [ptr(0), ptr(1)]);
                 assert!(!records[2].done());
                 executed.extend_from_slice(prefix);
@@ -4697,7 +4787,7 @@ mod elision_tests {
             assert_eq!(f.words.capacity(), 0);
         }
         TLS_WORDS.with_borrow(|local| assert!(local.iter().any(|s| s.is_empty() && s.as_ptr() == storage)));
-        let lists = submitted(&[this, this]);
+        let lists = submitted(&[this, this], true);
         assert!(lists.is_empty() && detach_parts(&lists).is_empty());
         assert!(submitted_as(this).is_null());
     }
@@ -4779,7 +4869,7 @@ mod elision_tests {
         assert!(!rec.done());
         assert_eq!(rec.handed.load(Acquire), 2);
         assert!(rec.run(true).is_none() && rec.done());
-        assert_eq!(submitted(&[this]), [back]);
+        assert_eq!(submitted(&[this], true), [back]);
     }
 
     #[test]
@@ -4788,7 +4878,7 @@ mod elision_tests {
         let mut list = boxed(0, std::ptr::null(), Made::Front);
         let this: This = (&raw mut *list).cast_const().cast();
         assert_eq!(list_close(this), S_OK);
-        assert!(submitted(&[this]).is_empty());
+        assert!(submitted(&[this], true).is_empty());
         assert_eq!(list_reset(this, this, &pipeline), S_OK);
         let first = locked_front(this).recording.clone().unwrap();
         draw(this, 3, 1, 0, 0);
@@ -4798,12 +4888,12 @@ mod elision_tests {
         assert!(first.abandoned.load(Acquire));
         let next = locked_front(this).recording.clone().unwrap();
         assert!(!locked_front(this).has_work);
-        let lists = submitted(&[this]); // implicit close
+        let lists = submitted(&[this], true); // implicit close
         if !larp_tracy::ON && !crate::cardzones::times() {
             assert!(lists.is_empty() && next.done());
         }
         assert_eq!(list_close(this), S_OK);
-        assert_eq!(submitted(&[this]), lists);
+        assert_eq!(submitted(&[this], true), lists);
         assert_eq!(list_reset(this, this, &pipeline), S_OK);
         assert_eq!(Arc::strong_count(&next), 1);
         let last = Arc::downgrade(locked_front(this).recording.as_ref().unwrap());
@@ -5337,7 +5427,7 @@ mod upload_tests {
                     scope.spawn(move || {
                         barrier.wait();
                         for _ in 0..4 {
-                            let lists = super::submitted(&[title as This, title as This]);
+                            let lists = super::submitted(&[title as This, title as This], true);
                             assert_eq!(lists, [addr as This; 2]);
                             assert_eq!(super::submitted_as(title as This), addr as This);
                             if worker < 2 {
