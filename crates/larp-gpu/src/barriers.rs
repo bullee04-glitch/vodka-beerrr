@@ -258,6 +258,13 @@ pub(crate) struct Texture {
     flags: u32,
 }
 
+impl Texture {
+    /// The texture the barrier names (a borrowed title resource).
+    pub(crate) fn resource(&self) -> *mut core::ffi::c_void {
+        self.resource
+    }
+}
+
 /// Every subresource of a texture, as a barrier's range.
 pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 

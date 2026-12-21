@@ -1285,8 +1285,15 @@ static BACKS: [Mutex<Vec<usize>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::
 
 /// A title list's calls, handed over in chunks, and the list of ours they
 /// are made on.
+use crate::rrraw::guides::surfaces::{self, FrameKey};
+
 pub(crate) struct Recording {
     kind: u32,
+    /// The render frame this recording belongs to (none: no raw boot), for
+    /// the Beer RR guide captures (larp-more-better v0.8.1, GPL-3.0-or-later).
+    surfaces: Option<FrameKey>,
+    captures: Option<Arc<Mutex<surfaces::Held>>>,
+    rr_prefix: std::sync::OnceLock<(FrameKey, Arc<surfaces::PrefixLayouts>)>,
     inner: Mutex<Inner>,
     /// Translated to its end.
     done: AtomicBool,
@@ -1399,8 +1406,15 @@ impl Inner {
 
 impl Recording {
     fn new(kind: u32) -> Self {
+        Self::with_surface_key(kind, surfaces::render_key())
+    }
+
+    fn with_surface_key(kind: u32, surfaces: Option<FrameKey>) -> Self {
         Recording {
             kind,
+            surfaces,
+            captures: surfaces.map(|_| Arc::new(Mutex::new(surfaces::Held::default()))),
+            rr_prefix: std::sync::OnceLock::new(),
             inner: Mutex::new(Inner {
                 trace: (trace_us() != 0).then(Arc::<RecordingTrace>::default),
                 ..Inner::default()
@@ -1707,7 +1721,14 @@ impl Recording {
             }
             // (A global table is read under [`reading`], at each draw.)
             let start = tracing.then(trace::Start::now);
-            let (calls, closed) = translate(back, &chunk, self);
+            let run = || {
+                surfaces::translating(self.surfaces, self.captures.clone(), || translate(back, &chunk, self))
+            };
+            let (calls, closed) = if let Some((key, layouts)) = self.rr_prefix.get() {
+                surfaces::submitted(*key, layouts.clone(), run)
+            } else {
+                run()
+            };
             if let Some(start) = start {
                 timing = Some(start.finish(calls, closed, worker));
             }

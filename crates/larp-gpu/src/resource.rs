@@ -1346,6 +1346,8 @@ pub(crate) struct HostTexture {
     /// its memory may be other members' too (for the Beer RR guides, from
     /// larp-more-better v0.8.1, GPL-3.0-or-later).
     pooled: bool,
+    /// Last recorded subresource-0 layout for an unsubmitted RR guide producer.
+    recorded_layout0: std::sync::atomic::AtomicU32,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -2227,6 +2229,7 @@ impl HostTexture {
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
             pooled: false,
+            recorded_layout0: std::sync::atomic::AtomicU32::new(layout),
         }
     }
 
@@ -2235,6 +2238,26 @@ impl HostTexture {
     /// v0.8.1, GPL-3.0-or-later).
     pub(crate) fn pooled(&self) -> bool {
         self.pooled
+    }
+
+    pub(crate) fn note_recorded_layout0(&self, layout: u32) {
+        self.recorded_layout0.store(layout, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn recorded_layout0(&self) -> u32 {
+        self.recorded_layout0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> Self {
+        Self::new(texture, layout)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_pooled_for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> Self {
+        let mut copy = Self::new(texture, layout);
+        copy.pooled = true;
+        copy
     }
 
     /// A texture of the layer's own that rests in legacy state `rest`

@@ -15,6 +15,9 @@ use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, T
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 pub(crate) mod host;
+mod safe_read;
+#[cfg(test)]
+mod safe_read_tests;
 mod setnames;
 pub(crate) mod stage;
 
@@ -143,7 +146,23 @@ impl Heap {
     /// handle - start < step * count. A run of handles from one that lies in
     /// the heap is so tested with no division.
     pub(crate) fn end(&self) -> u64 {
-        increment(self.desc.kind).map_or(self.start, |step| self.start + u64::from(step) * u64::from(self.desc.count))
+        increment(self.desc.kind)
+            .and_then(|step| self.start.checked_add(u64::from(step) * u64::from(self.desc.count)))
+            .unwrap_or(self.start)
+    }
+
+    /// Only heaps backed by our own `Memory::zeroed` can skip the placed-page check.
+    pub(crate) fn owns_memory(&self) -> bool {
+        self.memory.is_some()
+    }
+
+    /// Nonempty `[start, end)` range of a shader-visible view heap.
+    pub(crate) fn checked_view_bounds(&self) -> Option<(u64, u64)> {
+        if self.start == 0 || self.desc.kind != VIEWS_KIND || !self.desc.shader_visible() {
+            return None;
+        }
+        let end = self.end();
+        (end > self.start).then_some((self.start, end))
     }
 }
 
@@ -1888,7 +1907,39 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
         return None;
     }
-    let [tag, i, generation] = read_record::<3>(handle);
+    view_from_header(read_record::<3>(handle))
+}
+
+/// Optional draw lookup after checking the slot against [`Heap::checked_view_bounds`].
+/// Use the same stripe validation as [`read_striped`], but skip a busy slot
+/// after bounded retries and never park a reader for an optional capture.
+pub(crate) fn view_safe(handle: u64, own_memory: bool) -> Option<View> {
+    use std::sync::atomic::{Ordering, fence};
+
+    if handle == 0 || !handle.is_multiple_of(16) {
+        return None;
+    }
+    handle.checked_add(16)?;
+    let stripe = stripe(handle);
+    for attempt in 0..64 {
+        let before = stripe.load(Ordering::Acquire);
+        if before & STRIPE_WRITERS == 0 {
+            let header = safe_read::header(handle, own_memory)?;
+            fence(Ordering::Acquire);
+            if stripe.load(Ordering::Relaxed) == before {
+                return view_from_header(header);
+            }
+        }
+        if attempt < 32 {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+    None
+}
+
+fn view_from_header([tag, i, generation]: [u32; 3]) -> Option<View> {
     if tag != VIEW_TAG {
         return None;
     }

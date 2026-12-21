@@ -1,30 +1,18 @@
 //! Beer RR title-state owner: puts the title's reflection state into the
 //! raw mode `LARP_RR_RAW_TITLE` asks for, before title threads start.
 //!
-//! Phase 1a (this file's first landing): the site tables, matching and boot
-//! refusal logic ported from larp-more-better v0.8.1 `rrtitle.rs`
-//! (GPL-3.0-or-later; Beer lineage via Beer by Foxhound, readmet3xt-lab),
-//! wired as a read-only verification (`verify_at_boot`): every site of the
-//! asked plan is checked against the mapped title image and the verdict is
-//! logged, but nothing is patched and the host is handed a refused report
-//! (`phase1a_not_yet_armed`). Placing the Beer writes before the host raw
-//! pipeline exists would blank the title's own reflection state with no
-//! replacement. Frame-hook/stub placement, probe rows and `route_picked`
-//! follow with the `rtultra` port in later Phase 1 steps.
-//!
-//! Check sites (LMB compares live or `title_code_before_tls`) are compared
-//! live first, then against the title's original bytes read from the image
-//! file: Vodka's own upscaler hooks patch some of that code before this
-//! runs, so a live mismatch there is expected and the on-disk bytes are the
-//! honest version check. A note line says which sites were live-patched.
+//! Ported from larp-more-better v0.8.1 `rrtitle.rs` (GPL-3.0-or-later;
+//! Beer lineage via Beer by Foxhound, readmet3xt-lab). Only Beer has a
+//! placement path. The other plans need the rtultra reset hook.
+//! Verification stays read-only unless `LARP_RR_RAW_READY=1` and the
+//! host confirms it can consume raw reflections before the first frame.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// The title's per-frame reflection mask getter (the `FRAME_MASK` site).
 const FRAME_MASK_GETTER: usize = 0x0520_53D0;
 
-static BASE: AtomicUsize = AtomicUsize::new(0);
 static TELEMETRY: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,7 +98,7 @@ pub(crate) fn boot_mode(
 pub(crate) fn startup_backend(boot_upscaler: Option<u32>) -> Result<(), &'static str> {
     use larp_gpu::dlss;
     backend_for(boot_upscaler, || {
-        dlss::answers() && larp_gpu::rr::asked() && dlss::rr_available()
+        dlss::answers() && dlss::rr_at_start() && larp_gpu::rr::asked() && dlss::rr_active()
     })?;
     if larp_gpu::cardmem::share_pool() { Err("alias_pool_shared") } else { Ok(()) }
 }
@@ -368,23 +356,16 @@ impl ArmOutcome {
     }
 
     pub(crate) fn report(&self, mode: TitleMode, sites: &[Site]) -> larp_gpu::rrraw::ArmReport {
-        let in_place = |(s, (&m, &p)): (&Site, (&bool, &bool))| m && s.beer_site > 0 && (self.code != "not_placed" || p);
-        let sites_in = sites
-            .iter()
-            .zip(self.matched.iter().zip(&self.placed))
-            .filter(|&pair| in_place(pair))
-            .fold(0, |mask, (s, _)| mask | 1 << (s.beer_site - 1));
-        let guards_held = sites.iter().zip(&self.matched).all(|(s, &m)| m || s.beer_site > 0);
+        // ArmReport::complete checks only bit masks. A successful dry run
+        // or a rollback failure must never look like a complete Beer arm.
         larp_gpu::rrraw::ArmReport {
-            sites: if guards_held { sites_in } else { 0 },
+            sites: if self.ok { self.sites_mask(sites) } else { 0 },
             hooks: if self.ok { self.hooks_mask(sites) } else { 0 },
             title: gpu_mode(mode),
             reason: self.code,
         }
     }
 
-    // Phase 1b: consumed by the real placement path (`arm_at_boot`).
-    #[allow(dead_code)]
     pub(crate) fn startup_error(&self) -> Result<(), String> {
         if self.partly_patched {
             return Err(format!("LARP_RR_RAW_TITLE left the title partly patched: {}", self.reason));
@@ -392,7 +373,6 @@ impl ArmOutcome {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(crate) fn sites_mask(&self, sites: &[Site]) -> u8 {
         sites
             .iter()
@@ -422,47 +402,70 @@ fn bits(mask: u8, n: u8) -> String {
     (0..n).map(|i| if mask & 1 << i != 0 { '1' } else { '0' }).collect()
 }
 
-// Phase 1b: the placement path (`arm_at_boot`) replaces Phase 1a's dry run.
-#[allow(dead_code)]
-pub(crate) unsafe fn arm_sites(
+/// Match every guard and every destination before preparing the host. The
+/// loader compares the old bytes again on each patch, including on undo.
+fn arm_sites(
     sites: &[Site],
-    addr: impl Fn(usize) -> usize,
-    before_tls: impl Fn(usize, &[u8]) -> Vec<u8>,
-    mut place: impl FnMut(&Site, usize) -> Result<(), String>,
-    mut undo: impl FnMut(&Site, usize, &[u8]) -> Result<(), String>,
+    read: impl Fn(&Site) -> Option<Vec<u8>>,
+    tls: &[TlsGuard],
+    ready: bool,
+    host_ready: impl FnOnce() -> Result<(), &'static str>,
+    mut patch: impl FnMut(&Site, &[u8], &[u8]) -> Result<(), String>,
+    accept: impl FnOnce(larp_gpu::rrraw::ArmReport) -> bool,
 ) -> ArmOutcome {
-    let matched: Vec<bool> = sites
+    let matched = sites
         .iter()
-        .map(|s| {
-            let at = addr(s.rva);
-            let live = unsafe { std::slice::from_raw_parts(at as *const u8, s.expect.len()) };
-            live == s.expect || (s.place == Place::Check && before_tls(at, live) == s.expect)
-        })
+        .map(|s| read(s).is_some_and(|live| matches_site(s, &live, tls)))
         .collect();
-    let mut placed = vec![false; sites.len()];
-    if let Some(i) = matched.iter().position(|m| !m) {
-        let reason = format!("{}_bytes_differ", sites[i].name);
-        return ArmOutcome { matched, placed, ok: false, partly_patched: false, reason, code: "bytes_differ" };
+    let mut outcome = dry_outcome(sites, matched);
+    if !ready || outcome.code == "bytes_differ" {
+        return outcome;
     }
-    let mut saved: Vec<Vec<u8>> = Vec::with_capacity(sites.len());
+    if let Err(reason) = host_ready() {
+        return ArmOutcome::refused(reason);
+    }
+
     for (i, s) in sites.iter().enumerate() {
-        let at = addr(s.rva);
-        if let Err(e) = place(s, at) {
-            let mut put_back = 0;
-            for j in (0..i).rev() {
-                if undo(&sites[j], addr(sites[j].rva), &saved[j]).is_ok() {
-                    placed[j] = false;
-                    put_back += 1;
-                }
-            }
-            let reason = format!("{}_not_placed({e})_put_back_{put_back}_of_{i}", s.name);
-            let partly_patched = put_back < i;
-            return ArmOutcome { matched, placed, ok: false, partly_patched, reason, code: "not_placed" };
+        let Place::Write(new) = s.place else { continue };
+        // A write site must match stock bytes exactly, so s.expect is the
+        // pre-write snapshot. Include even a failing write if it changed.
+        let result = patch(s, s.expect, new);
+        let live = read(s);
+        outcome.placed[i] = live.as_deref() != Some(s.expect);
+        if result.is_err() || live.as_deref() != Some(new) {
+            outcome.code = "not_placed";
+            let why = result.err().unwrap_or_else(|| "readback".to_owned());
+            outcome.reason = format!("{}_not_placed({why})", s.name);
+            break;
         }
-        saved.push(unsafe { std::slice::from_raw_parts(at as *const u8, s.expect.len()) }.to_vec());
-        placed[i] = true;
     }
-    ArmOutcome { matched, placed, ok: true, partly_patched: false, reason: "armed".to_owned(), code: "ok" }
+    if outcome.code != "not_placed" {
+        outcome.ok = true;
+        outcome.code = "ok";
+        outcome.reason = "armed".to_owned();
+        let report = outcome.report(TitleMode::Beer, sites);
+        if report.complete() && accept(report) {
+            return outcome;
+        }
+        outcome.ok = false;
+        outcome.code = "host_refused";
+        outcome.reason = outcome.code.to_owned();
+    }
+
+    for (s, placed) in sites.iter().zip(&mut outcome.placed).rev() {
+        let Place::Write(new) = s.place else { continue };
+        if *placed {
+            // Never overwrite unknown bytes, even when undoing. Attempt
+            // every remaining undo if one fails, then refuse startup.
+            if patch(s, new, s.expect).is_ok() && read(s).as_deref() == Some(s.expect) {
+                *placed = false;
+            } else {
+                outcome.partly_patched = true;
+                outcome.reason.push_str(&format!("_undo_failed({})", s.name));
+            }
+        }
+    }
+    outcome
 }
 
 pub(crate) fn refusal(base: usize, settings_hooked: bool, reset_hooked: bool) -> Option<&'static str> {
@@ -477,31 +480,14 @@ pub(crate) fn refusal(base: usize, settings_hooked: bool, reset_hooked: bool) ->
     }
 }
 
-#[allow(dead_code)]
-pub(crate) unsafe fn arm_title(
-    base: usize,
-    settings_hooked: bool,
-    reset_hooked: bool,
-    sites: &[Site],
-    addr: impl Fn(usize) -> usize,
-    before_tls: impl Fn(usize, &[u8]) -> Vec<u8>,
-    place: impl FnMut(&Site, usize) -> Result<(), String>,
-    undo: impl FnMut(&Site, usize, &[u8]) -> Result<(), String>,
-) -> ArmOutcome {
-    match refusal(base, settings_hooked, reset_hooked) {
-        Some(reason) => ArmOutcome::refused(reason),
-        None => unsafe { arm_sites(sites, addr, before_tls, place, undo) },
-    }
-}
-
-const HELD: &str = "grid,upscale_off,reflection_quality_ultra";
+const HELD: &str = "grid,upscale_off";
 
 pub(crate) fn arm_line(mode: TitleMode, sites: &[Site], outcome: &ArmOutcome) -> String {
     format!(
         "LARP_RR_RAW_TITLE mode={} ok={} sites={} hooks={} stubs={} held={} reason={}",
         mode.name(),
         u8::from(outcome.ok),
-        bits(outcome.report(mode, sites).sites, 7),
+        bits(outcome.sites_mask(sites), 7),
         bits(outcome.hooks_mask(sites), 2),
         bits(outcome.stubs_mask(sites), 2),
         if outcome.ok { HELD } else { "none" },
@@ -576,8 +562,7 @@ pub fn probe_unavailable(reason: &str) {
     }
 }
 
-/// Phase 1a dry-run outcome from the matched table: never `ok` (nothing was
-/// placed), so the log line holds nothing and the host report stays refused.
+/// A successful match alone never authorizes a host arm.
 fn dry_outcome(sites: &[Site], matched: Vec<bool>) -> ArmOutcome {
     let placed = vec![false; sites.len()];
     match matched.iter().position(|m| !m) {
@@ -600,120 +585,183 @@ fn dry_outcome(sites: &[Site], matched: Vec<bool>) -> ArmOutcome {
     }
 }
 
-/// Phase 1a entry point, called from `apps/larp` after the settings hooks
-/// are placed and before the title runs: verifies the asked plan's site
-/// bytes against the mapped title image (read-only), logs the
-/// `LARP_RR_RAW_TITLE` verdict and hands the host a refused report
-/// (`phase1a_not_yet_armed`). Real placement lands with the host raw
-/// pipeline in Phase 1b+.
-pub fn verify_at_boot(base: usize) {
+struct TlsGuard {
+    site: Site,
+    written: Vec<u8>,
+}
+
+fn matches_site(site: &Site, live: &[u8], tls: &[TlsGuard]) -> bool {
+    live == site.expect
+        || (site.place == Place::Check && tls.iter().any(|g| g.site == *site && g.written == live))
+}
+
+/// Vodka redirects each gs:[58h] load to a register-specific 32-byte
+/// thunk. Check that only these instructions changed during mapping, and
+/// that every call names the same allocation. Later comparisons include
+/// the complete captured rel32, even for the single-load route guard.
+fn tls_page(at: usize, original: &[u8], written: &[u8]) -> Option<usize> {
+    if original.len() != written.len() {
+        return None;
+    }
+    let mut page = None;
+    let mut i = 0;
+    while i < original.len() {
+        if original[i] == written[i] {
+            i += 1;
+            continue;
+        }
+        let &[0x65, rex @ (0x48 | 0x4c), 0x8b, rm, 0x25, 0x58, 0, 0, 0] = original.get(i..i + 9)? else {
+            return None;
+        };
+        let reg = usize::from((rm >> 3) & 7 | (rex & 4) << 1);
+        let call = &written[i..i + 9];
+        if rm & 0xc7 != 4 || reg == 4 || call[0] != 0xe8 || call[5..] != [0x0f, 0x1f, 0x40, 0] {
+            return None;
+        }
+        let rel = i32::from_le_bytes(call[1..5].try_into().ok()?);
+        let target = at.checked_add(i + 5)?.checked_add_signed(rel as isize)?;
+        let base = target.checked_sub(reg * 32)?;
+        if base == 0 || !base.is_multiple_of(0x10000) || page.is_some_and(|p| p != base) {
+            return None;
+        }
+        page = Some(base);
+        i += 9;
+    }
+    page
+}
+
+fn read_site(base: usize, size_of_image: usize, site: &Site) -> Option<Vec<u8>> {
+    use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess};
+    let len = site.expect.len();
+    if site.rva.checked_add(len)? > size_of_image {
+        return None;
+    }
+    let at = base.checked_add(site.rva)?;
+    let mut bytes = vec![0; len];
+    let mut n = 0;
+    // SAFETY: the destination has len bytes. The OS checks the source,
+    // including unmapped gaps or inaccessible pages in the image.
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as _, bytes.as_mut_ptr().cast(), len, &mut n) };
+    (ok != 0 && n == len).then_some(bytes)
+}
+
+/// The two TLS-containing check sites, sampled immediately after `load`
+/// while the original prepared bytes are still available and before hooks.
+/// It owns what it sampled: `prepared` is dropped long before the arm.
+pub struct BootImage {
+    base: usize,
+    size_of_image: usize,
+    known: bool,
+    tls: Vec<TlsGuard>,
+}
+
+pub fn loaded(image: &larp_loader::LoadedImage, prepared: &larp_loader::PreparedImage) -> BootImage {
+    let known = larp_game::identify(prepared.original_hash.to_hex().as_str()).is_some();
+    let mut boot = BootImage {
+        base: image.base(),
+        size_of_image: image.info().size_of_image as usize,
+        known,
+        tls: Vec::new(),
+    };
+    if !known || !larp_gpu::rrraw::requested() || !matches!(larp_loader::title_tls_index(), Some(1..)) {
+        return boot;
+    }
+    let mut page = None;
+    for site in [FRAME_MASK, ROUTE_SITES[4]] {
+        let Some(offset) = prepared.info.rva_to_file_offset(site.rva as u32) else { continue };
+        let start = offset as usize;
+        if prepared.bytes.get(start..start + site.expect.len()) != Some(site.expect) {
+            continue;
+        }
+        let Some(written) = read_site(boot.base, boot.size_of_image, &site) else { continue };
+        let Some(base) = tls_page(boot.base + site.rva, site.expect, &written) else { continue };
+        if page.is_some_and(|p| p != base) {
+            boot.tls.clear();
+            break;
+        }
+        page = Some(base);
+        boot.tls.push(TlsGuard { site, written });
+    }
+    boot
+}
+
+fn ready_flag(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+fn frame_generation_off() -> bool {
+    use larp_gpu::dlssfg;
+    // status() is empty only when no generation was requested. The XeSS
+    // environment override can select a swap chain before its first present.
+    dlssfg::status().is_empty()
+        && dlssfg::running().is_none()
+        && dlssfg::generated_each() == 0
+        && !dlssfg::xess_presents()
+        && std::env::var_os("LARP_XESS_FG").is_none_or(|v| v.is_empty() || v == "0")
+}
+
+/// # Safety
+/// `boot` must be from this boot's original mapping, still loaded, before
+/// any title thread starts. An error must prevent the title from starting.
+pub unsafe fn arm_at_boot(
+    boot: BootImage,
+    rr_at_start: bool,
+    host_ready: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), String> {
     let asked = asked_at_boot();
     note_telemetry(asked.requested, asked.probe);
     if !asked.requested {
-        refuse(asked.title, asked.requested, "rr_raw_unset", hand_to_host);
-        return;
+        refuse(asked.title, false, "rr_raw_unset", hand_to_host);
+        return Ok(());
     }
     let backend = startup_backend(crate::settings::boot_upscaler());
     let mode = match boot_mode(asked.title, asked.requested, backend) {
         Ok(mode) => mode,
         Err(reason) => {
-            refuse(asked.title, asked.requested, reason, hand_to_host);
-            return;
+            refuse(asked.title, true, reason, hand_to_host);
+            return Ok(());
         }
     };
-    verify_mode(base, mode, crate::settings::applied());
-}
-
-/// One section of a PE image: virtual address, virtual size, file pointer, raw size.
-type Section = (u32, u32, u32, u32);
-
-/// The file offset of `rva` in an image with `sections`, if it lies in one.
-fn file_offset(sections: &[Section], rva: usize) -> Option<u64> {
-    let rva = u32::try_from(rva).ok()?;
-    sections.iter().find_map(|&(vaddr, vsize, rawptr, rawsize)| {
-        (rva >= vaddr && rva - vaddr < vsize.max(rawsize)).then(|| u64::from(rawptr) + u64::from(rva - vaddr))
-    })
-}
-
-/// The bytes at `rva` in the title image file `path`, as the image held them
-/// before any hook: the file's section table maps the address, then the
-/// asked range is read from it.
-fn original_at(path: &std::path::Path, rva: usize, len: usize) -> Option<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut dos = [0u8; 0x40];
-    file.read_exact(&mut dos).ok()?;
-    let e_lfanew = u32::from_le_bytes(dos[0x3c..0x40].try_into().ok()?) as u64;
-    file.seek(SeekFrom::Start(e_lfanew)).ok()?;
-    let mut pe = [0u8; 4 + 20];
-    file.read_exact(&mut pe).ok()?;
-    let sections = u16::from_le_bytes(pe[6..8].try_into().ok()?) as usize;
-    let opt_size = u16::from_le_bytes(pe[20..22].try_into().ok()?) as u64;
-    file.seek(SeekFrom::Start(e_lfanew + 24 + opt_size)).ok()?;
-    let mut table = vec![0u8; sections * 40];
-    file.read_exact(&mut table).ok()?;
-    let sections: Vec<Section> = table
-        .chunks_exact(40)
-        .map(|s| {
-            let word = |at: usize| u32::from_le_bytes(s[at..at + 4].try_into().unwrap());
-            (word(12), word(8), word(20), word(16))
-        })
-        .collect();
-    let offset = file_offset(&sections, rva)?;
-    file.seek(SeekFrom::Start(offset)).ok()?;
-    let mut bytes = vec![0u8; len];
-    file.read_exact(&mut bytes).ok()?;
-    Some(bytes)
-}
-
-/// The image file this boot was mapped from (for the original-bytes check).
-fn image_file(base: usize) -> Option<std::path::PathBuf> {
-    crate::runtime::image_path(base)
-}
-
-fn verify_mode(base: usize, mode: TitleMode, settings_hooked: bool) {
-    BASE.store(base, Relaxed);
     let sites = plan(mode);
-    // Beer mode waives the reset hook (LMB's rule); Hooks/Full need the
-    // `rtultra` reset hook, which lands in Phase 1b+, so they refuse here.
-    let reset_hooked = !hooked_mode(mode);
-    let outcome = match refusal(base, settings_hooked, reset_hooked) {
-        Some(reason) => ArmOutcome::refused(reason),
-        None => {
-            let path = image_file(base);
-            let mut notes: Vec<String> = Vec::new();
-            // SAFETY: `base` is the mapped title image and no title thread
-            // runs yet; the reads stay inside its sections (the site RVAs
-            // were verified against the image file).
-            let matched = sites
-                .iter()
-                .map(|s| {
-                    let live = unsafe { std::slice::from_raw_parts((base + s.rva) as *const u8, s.expect.len()) };
-                    if live == s.expect {
-                        return true;
-                    }
-                    if s.place != Place::Check {
-                        return false;
-                    }
-                    let original = path.as_deref().and_then(|p| original_at(p, s.rva, s.expect.len()));
-                    let from_file = original.as_deref() == Some(s.expect);
-                    notes.push(format!(
-                        "LARP_RR_RAW_TITLE_NOTE site={} live_patched=1 disk_original={}",
-                        s.name,
-                        u8::from(from_file)
-                    ));
-                    from_file
-                })
-                .collect();
-            for note in &notes {
-                tracing::info!("{note}");
-            }
-            dry_outcome(&sites, matched)
-        }
+    let base = boot.base;
+    let ready = ready_flag(std::env::var("LARP_RR_RAW_READY").ok().as_deref());
+    let outcome = if !boot.known {
+        ArmOutcome::refused("unknown_build")
+    } else if let Some(reason) =
+        refusal(base, crate::settings::applied(), !hooked_mode(mode) || larp_gpu::dlss::reset_request_hooked())
+    {
+        ArmOutcome::refused(reason)
+    } else {
+        arm_sites(
+            &sites,
+            |s| read_site(boot.base, boot.size_of_image, s),
+            &boot.tls,
+            ready,
+            || {
+                if !rr_at_start {
+                    return Err("rr_not_hooked");
+                }
+                if !frame_generation_off() {
+                    return Err("frame_generation_on");
+                }
+                if !larp_gpu::rrraw::preparing() || larp_gpu::rrraw::armed() {
+                    return Err("host_not_preparing");
+                }
+                host_ready()
+            },
+            |s, old, new| {
+                // SAFETY: the known, mapped image is quiescent by contract.
+                // The Beer plan contains only same-size checked replacements.
+                unsafe { larp_loader::patch(base + s.rva, old, new) }.map_err(|e| e.to_string())
+            },
+            |report| larp_gpu::rrraw::arm(report) && larp_gpu::rrraw::beer_boot(),
+        )
     };
     log_arm(mode, &sites, &outcome);
-    // Nothing was placed, so the host must not arm: hand it the refusal.
-    hand_to_host(ArmOutcome::refused("phase1a_not_yet_armed").report(mode, &[]));
+    if !outcome.ok {
+        hand_to_host(outcome.report(mode, &sites));
+    }
+    outcome.startup_error()
 }
 
 
@@ -757,7 +805,9 @@ mod tests {
             code: "dry_run",
         };
         let report = outcome.report(TitleMode::Beer, &sites);
-        assert_eq!(report.sites, larp_gpu::rrraw::ArmReport::ALL_SITES);
+        // A dry run matched every site, but the host is told of no complete
+        // arm: its report carries zero sites.
+        assert_eq!(report.sites, 0);
         assert_eq!(outcome.sites_mask(&sites), larp_gpu::rrraw::ArmReport::ALL_SITES);
         let line = arm_line(TitleMode::Beer, &sites, &outcome);
         assert_eq!(
@@ -766,48 +816,67 @@ mod tests {
         );
     }
 
+    const NAMES: [&str; 7] = ["a", "b", "c", "d", "e", "f", "g"];
+    const STOCK: [u8; 7] = [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16];
+
+    /// Seven sites, one per Beer bit, eight bytes apart, in an image that
+    /// holds the stock byte of each.
+    fn seven(place: impl Fn(usize) -> Place) -> (Vec<Site>, RefCell<Vec<u8>>) {
+        let sites = (0..7)
+            .map(|i| Site { name: NAMES[i], beer_site: i as u8 + 1, rva: i * 8, expect: &STOCK[i..=i], place: place(i) })
+            .collect();
+        let mut image = vec![0u8; 7 * 8];
+        for (i, byte) in STOCK.iter().enumerate() {
+            image[i * 8] = *byte;
+        }
+        (sites, RefCell::new(image))
+    }
+
+    fn read(image: &RefCell<Vec<u8>>) -> impl Fn(&Site) -> Option<Vec<u8>> + '_ {
+        |s: &Site| Some(image.borrow()[s.rva..s.rva + s.expect.len()].to_vec())
+    }
+
     #[test]
     fn arm_sites_places_when_all_match() {
-        let expect_a: &[u8] = &[0xaa, 0xbb];
-        let expect_b: &[u8] = &[0xcc];
-        let sites = [site("a", 0, expect_a), site("b", 4, expect_b)];
-        let image: RefCell<Vec<u8>> = RefCell::new(vec![0xaa, 0xbb, 0, 0, 0xcc, 0, 0, 0]);
+        let (sites, image) = seven(|i| if i == 0 { Place::Write(&[0x90]) } else { Place::Check });
         let placed = RefCell::new(Vec::new());
-        let outcome = unsafe {
-            arm_sites(
-                &sites,
-                |rva| image.borrow().as_ptr() as usize + rva,
-                |_, live| live.to_vec(),
-                |s, _| {
-                    placed.borrow_mut().push(s.name);
-                    Ok(())
-                },
-                |_, _, _| Ok(()),
-            )
-        };
-        assert!(outcome.ok);
-        assert_eq!(placed.borrow().as_slice(), ["a", "b"]);
+        let outcome = arm_sites(
+            &sites,
+            read(&image),
+            &[],
+            true,
+            || Ok(()),
+            |s, old, new| {
+                placed.borrow_mut().push(s.name);
+                let mut image = image.borrow_mut();
+                assert_eq!(&image[s.rva..s.rva + old.len()], old);
+                image[s.rva..s.rva + new.len()].copy_from_slice(new);
+                Ok(())
+            },
+            |_| true,
+        );
+        assert!(outcome.ok, "{outcome:?}");
+        assert_eq!(placed.borrow().as_slice(), ["a"]);
+        assert_eq!(image.borrow()[0], 0x90);
     }
 
     #[test]
     fn arm_sites_refuses_before_placing_on_mismatch() {
-        let expect_a: &[u8] = &[0xaa];
-        let expect_b: &[u8] = &[0xcc];
-        let sites = [site("a", 0, expect_a), site("b", 4, expect_b)];
-        let image: RefCell<Vec<u8>> = RefCell::new(vec![0xaa, 0, 0, 0, 0xdd, 0, 0, 0]);
+        let (sites, image) = seven(|_| Place::Write(&[0x90]));
+        image.borrow_mut()[8] = 0xdd;
         let placed = RefCell::new(Vec::new());
-        let outcome = unsafe {
-            arm_sites(
-                &sites,
-                |rva| image.borrow().as_ptr() as usize + rva,
-                |_, live| live.to_vec(),
-                |s, _| {
-                    placed.borrow_mut().push(s.name);
-                    Ok(())
-                },
-                |_, _, _| Ok(()),
-            )
-        };
+        let outcome = arm_sites(
+            &sites,
+            read(&image),
+            &[],
+            true,
+            || Ok(()),
+            |s, _, _| {
+                placed.borrow_mut().push(s.name);
+                Ok(())
+            },
+            |_| true,
+        );
         assert!(!outcome.ok);
         assert_eq!(outcome.code, "bytes_differ");
         assert_eq!(outcome.reason, "b_bytes_differ");
@@ -816,26 +885,33 @@ mod tests {
 
     #[test]
     fn arm_sites_undoes_on_place_failure() {
-        let expect_a: &[u8] = &[0xaa];
-        let expect_b: &[u8] = &[0xbb];
-        let sites = [site("a", 0, expect_a), site("b", 2, expect_b)];
-        let image: RefCell<Vec<u8>> = RefCell::new(vec![0xaa, 0, 0xbb, 0]);
+        let (sites, image) = seven(|_| Place::Write(&[0x90]));
         let undone = RefCell::new(Vec::new());
-        let outcome = unsafe {
-            arm_sites(
-                &sites,
-                |rva| image.borrow().as_ptr() as usize + rva,
-                |_, live| live.to_vec(),
-                |s, _| if s.name == "b" { Err("nope".to_owned()) } else { Ok(()) },
-                |s, _, _| {
+        let outcome = arm_sites(
+            &sites,
+            read(&image),
+            &[],
+            true,
+            || Ok(()),
+            |s, old, new| {
+                if s.name == "b" {
+                    return Err("nope".to_owned());
+                }
+                let mut image = image.borrow_mut();
+                let placing = old == s.expect;
+                assert_eq!(&image[s.rva..s.rva + old.len()], old);
+                image[s.rva..s.rva + new.len()].copy_from_slice(new);
+                if !placing {
                     undone.borrow_mut().push(s.name);
-                    Ok(())
-                },
-            )
-        };
+                }
+                Ok(())
+            },
+            |_| true,
+        );
         assert!(!outcome.ok);
-        assert!(!outcome.partly_patched);
+        assert!(!outcome.partly_patched, "{outcome:?}");
         assert_eq!(undone.borrow().as_slice(), ["a"]);
+        assert_eq!(image.borrow()[0], STOCK[0]);
     }
 
     #[test]
@@ -844,16 +920,6 @@ mod tests {
         assert_eq!(backend_for(Some(larp_gpu::dlss::FSR), || true), Err("boot_upscaler_not_rr"));
         assert_eq!(backend_for(Some(larp_gpu::dlss::DLSS), || false), Err("rr_not_there"));
         assert_eq!(backend_for(Some(larp_gpu::dlss::DLSS), || true), Ok(()));
-    }
-
-    #[test]
-    fn file_offsets_follow_the_section_table() {
-        let sections = [(0x1000, 0x100, 0x400, 0x200), (0x5000, 0x10, 0x800, 0x10)];
-        assert_eq!(file_offset(&sections, 0x1000), Some(0x400));
-        assert_eq!(file_offset(&sections, 0x1040), Some(0x440));
-        assert_eq!(file_offset(&sections, 0x1100), Some(0x500));
-        assert_eq!(file_offset(&sections, 0x0fff), None);
-        assert_eq!(file_offset(&sections, 0x9000), None);
     }
 
     #[test]

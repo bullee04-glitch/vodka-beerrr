@@ -421,11 +421,15 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
 pub(crate) fn host_shader_quad_unpromoted(container: &[u8]) -> Result<HostShader, String> {
     translation(container, Variant::QuadUnpromoted)
 }
+pub(crate) fn host_shader_rr_raw(container: &[u8], raw: emit::RrRaw) -> Result<HostShader, String> {
+    translation(container, Variant::RrRaw(raw))
+}
 
 fn translate_uncached(c: &[u8], variant: Variant, strips: Strips) -> Result<HostShader, String> {
     let translate = || match variant {
         Variant::Base | Variant::BaseUnpromoted => emit::translate(c),
         Variant::Quad | Variant::QuadUnpromoted => emit::translate_quad_masked(c),
+        Variant::RrRaw(raw) => emit::translate_rr_raw(c, raw),
     };
     emit::with_postfx_strips(strips, || match variant {
         Variant::BaseUnpromoted | Variant::QuadUnpromoted => emit::with_promote_cbvs_disabled(translate),
@@ -440,6 +444,7 @@ enum Variant {
     Quad,
     BaseUnpromoted,
     QuadUnpromoted,
+    RrRaw(emit::RrRaw),
 }
 
 fn variant_id(variant: Variant) -> &'static str {
@@ -448,6 +453,7 @@ fn variant_id(variant: Variant) -> &'static str {
         Variant::Quad => "shader-quad-mask.dxil",
         Variant::BaseUnpromoted => "shader-replace-base.dxil",
         Variant::QuadUnpromoted => "shader-quad-mask-lean.dxil",
+        Variant::RrRaw(_) => "shader-rr-raw.dxil",
     }
 }
 
@@ -489,7 +495,7 @@ fn basis(state: &BuildState, table: Option<&Manifest>, container: &[u8], variant
     let covered = match variant {
         Variant::Base => Covered::Base,
         Variant::Quad => Covered::Quad,
-        Variant::BaseUnpromoted | Variant::QuadUnpromoted => return KeyBasis::Source,
+        Variant::BaseUnpromoted | Variant::QuadUnpromoted | Variant::RrRaw(_) => return KeyBasis::Source,
     };
     match table.and_then(|m| m.expected(profile, blake3::hash(container).as_bytes(), covered)) {
         Some(Expected::Digest(digest)) => KeyBasis::Output {
@@ -527,7 +533,12 @@ fn translation_key(state: &BuildState, container: &[u8], variant: Variant, strip
     let id = variant_id(variant);
     let wave32 = state.settings.wave32;
     let diagnostics = emit::differs_by_diagnostics(container);
-    let rules = postfx_key(emit::rules_for(container), strips);
+    // The emitter includes the effective keep mask only for the cull program.
+    let rules = match variant {
+        Variant::RrRaw(raw) => emit::rules_for_rr_raw(container, raw),
+        _ => emit::rules_for(container),
+    };
+    let rules = postfx_key(rules, strips);
     let source = cache_key(id, &state.source, wave32, diagnostics, &rules, container);
     let mut lookup = Lookup {
         key: source,
@@ -1995,6 +2006,57 @@ mod tests {
                 basis(&s, Some(&t), b"container", variant, Strips::default()),
                 KeyBasis::Source
             );
+        }
+    }
+
+    #[test]
+    fn rr_raw_uses_its_own_source_key_even_when_rules_match_stock() {
+        let (state, table) = matched_fixture();
+        let raw = Variant::RrRaw(emit::RrRaw::default());
+        let plain = Strips::default();
+        assert_eq!(basis(&state, Some(&table), b"container", raw, plain), KeyBasis::Source);
+        let key = |variant, strips| translation_key(&state, b"container", variant, strips).source;
+        for variant in [Variant::Base, Variant::Quad, Variant::BaseUnpromoted, Variant::QuadUnpromoted] {
+            assert_ne!(key(raw, plain), key(variant, plain));
+        }
+        assert_ne!(key(raw, plain), key(raw, Strips { dof: true, ..plain }));
+    }
+
+    #[test]
+    fn rr_raw_cull_keep_masks_and_stock_survive_independent_disk_round_trips() {
+        let fixture = Fixture::new("rr-raw");
+        let raw = |keep| Variant::RrRaw(emit::RrRaw { keep });
+        // Use distinct cull rule digests without requiring title assets.
+        let cases = [(Variant::Base, [7; 32], 1), (raw(0x444), [7; 32], 2), (raw(0x244), [8; 32], 3)];
+        let key = |variant, rules| cache_key(variant_id(variant), &[3; 32], true, false, &rules, b"container");
+        for (variant, rules, tag) in cases {
+            let key = key(variant, rules);
+            let mut host = shader();
+            host.dxil = vec![tag];
+            assert_eq!(fixture.cache.test_probe(|| key), None);
+            fixture.cache
+                .cached(b"container", variant, || source_lookup(key), |_| Ok(host))
+                .unwrap();
+        }
+        for (variant, rules, tag) in cases {
+            assert_eq!(fixture.cache.test_probe(|| key(variant, rules)), Some(vec![tag]));
+        }
+    }
+
+    #[test]
+    fn rr_raw_corpus_keys_vary_by_keep_only_for_cull() {
+        let Some(dir) = std::env::var_os("LARP_CORPUS_DXBC_DIR").map(PathBuf::from) else {
+            return;
+        };
+        let (state, _) = matched_fixture();
+        for hash in emit::RR_RAW {
+            let bytes = std::fs::read(dir.join(format!("{hash:016x}.dxbc"))).unwrap();
+            assert_eq!(key::program_id(&bytes), hash);
+            let raw_key = |keep| {
+                let variant = Variant::RrRaw(emit::RrRaw { keep });
+                translation_key(&state, &bytes, variant, Strips::default()).source
+            };
+            assert_eq!(raw_key(0x444) != raw_key(0x244), hash == crate::rrraw::state::CULL);
         }
     }
 

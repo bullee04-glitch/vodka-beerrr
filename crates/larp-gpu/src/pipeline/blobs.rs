@@ -501,6 +501,11 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
+/// A manifest warmup must not trigger an extra driver compilation for Beer RR.
+pub(super) fn warming_only() -> bool {
+    WARMING.get().0
+}
+
 /// Record the name once for the manifest and check the cache when warming.
 /// A compute pipeline always needs its host object and never uses the manifest.
 fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {

@@ -250,6 +250,9 @@ pub fn default_generator() -> Generator {
 /// layer's, no camera hook, no Streamline, no AMD runtime, given up after
 /// failures, ...).
 pub fn offered() -> Result<(Generator, u32), String> {
+    if crate::rrraw::beer_boot() {
+        return Err("Frame generation is disabled for Beer RR.".to_owned());
+    }
     let generator = chosen();
     offered_by(generator).map(|most| (generator, most)).map_err(|why| {
         if ASKED_GENERATOR.load(Relaxed) == 0 {
@@ -285,7 +288,7 @@ pub fn ask_generator(which: Option<u32>) {
 /// Multiplier (`2..=4`) requested via `settings.ini` when `frame_generator = xess`
 /// (`3`) and `frame_generation` is non-zero (`1..=3` generated frames), else `0`.
 pub(crate) fn asked_xess_multiplier() -> u32 {
-    if ASKED_GENERATOR.load(Relaxed) != 3 {
+    if crate::rrraw::beer_boot() || ASKED_GENERATOR.load(Relaxed) != 3 {
         return 0;
     }
     let generated = ASKED.load(Relaxed);
@@ -378,7 +381,7 @@ fn asked() -> u32 {
 /// Intel's swap chain (`crate::xefg`), taken at startup, and the layer's
 /// own generators never stand in for it.
 fn wanted() -> (Generator, u32) {
-    if ASKED_GENERATOR.load(Relaxed) == 3 {
+    if crate::rrraw::beer_boot() || ASKED_GENERATOR.load(Relaxed) == 3 {
         return (Generator::Fsr, 0);
     }
     let generator = chosen();
@@ -1116,6 +1119,32 @@ fn single(m: &M4) -> [[f32; 4]; 4] {
     m.map(|row| row.map(|v| v as f32))
 }
 
+// Beer RR uses the LMB 0.8.1 left-handed projection, including infinite far
+// planes. The stock frame generators retain their right-handed transforms.
+const FAR_LIMIT: f64 = 1e30;
+
+pub(crate) fn perspective_lh(near: f64, far: f64, fov: f64, aspect: f64, inverted: bool) -> Option<(M4, M4, f32)> {
+    if !(near > 0.0 && !far.is_nan() && near < far.min(FAR_LIMIT) && fov > 0.01 && fov < 3.1 && aspect > 0.1 && aspect < 10.0) {
+        return None;
+    }
+    let sy = 1.0 / (fov * 0.5).tan();
+    let sx = sy / aspect;
+    let (a, b) = match (far >= FAR_LIMIT, inverted) {
+        (false, false) => (far / (far - near), -near * far / (far - near)),
+        (false, true) => (-near / (far - near), near * far / (far - near)),
+        (true, false) => (1.0, -near),
+        (true, true) => (0.0, near),
+    };
+    let to_clip = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, 1.0], [0.0, 0.0, b, 0.0]];
+    let from_clip = [[1.0 / sx, 0.0, 0.0, 0.0], [0.0, 1.0 / sy, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / b], [0.0, 0.0, 1.0, -a / b]];
+    to_clip.iter().chain(&from_clip).flatten().all(|v| v.is_finite()).then_some((to_clip, from_clip, far.min(FAR_LIMIT) as f32))
+}
+
+pub(crate) fn camera_matrices(planes: [f32; 2], fov: f32, inverted: bool) -> Option<[[[f32; 4]; 4]; 2]> {
+    let view = View::of_parts(&CAMERA_SOURCE.get()?()?, planes, fov, inverted)?;
+    Some([single(&view.from_world), single(&view.to_clip)])
+}
+
 /// A camera as the feature wants it. Vectors are rows and a matrix stands
 /// to their right, as in the title: translation in the fourth row.
 #[derive(Clone, Copy)]
@@ -1138,6 +1167,14 @@ impl View {
     /// one and at right angles, and its projection the one the dispatch
     /// names.
     fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
+        Self::from_camera(camera, inputs.planes, inputs.fov, inputs.depth_inverted, false)
+    }
+
+    pub(crate) fn of_parts(camera: &Camera, planes: [f32; 2], fov: f32, depth_inverted: bool) -> Option<View> {
+        Self::from_camera(camera, planes, fov, depth_inverted, true)
+    }
+
+    fn from_camera(camera: &Camera, planes: [f32; 2], dispatch_fov: f32, depth_inverted: bool, raw: bool) -> Option<View> {
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
@@ -1156,32 +1193,46 @@ impl View {
         let (near, far) = (f64::from(camera.near.min(camera.far)), f64::from(camera.near.max(camera.far)));
         let fov = f64::from(camera.fov_degrees).to_radians();
         let aspect = f64::from(camera.aspect);
-        if !(near > 0.0 && far > near && far.is_finite() && fov > 0.01 && fov < 3.1 && aspect > 0.1 && aspect < 10.0) {
+        if raw && (camera.near.is_nan() || camera.far.is_nan() || planes.iter().any(|p| p.is_nan())) {
+            return None;
+        }
+        if !raw && !(near > 0.0 && far > near && far.is_finite() && fov > 0.01 && fov < 3.1 && aspect > 0.1 && aspect < 10.0) {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
-        let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
+        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
+        let close = |a: f64, b: f64| {
+            if raw && (a >= FAR_LIMIT || b >= FAR_LIMIT) {
+                a >= FAR_LIMIT && b >= FAR_LIMIT
+            } else {
+                (a - b).abs() <= 1e-3 * a.abs().max(b.abs())
+            }
+        };
+        if !(close(near, least) && close(far, most) && close(fov, f64::from(dispatch_fov))) {
             return None;
         }
+        let z = if raw { back.map(|v| -v) } else { back };
         let to_world = [
             [right[0], right[1], right[2], 0.0],
             [up[0], up[1], up[2], 0.0],
-            [back[0], back[1], back[2], 0.0],
+            [z[0], z[1], z[2], 0.0],
             [at[0], at[1], at[2], 1.0],
         ];
         // The inverse of a rotation and a translation.
         let from_world = [
-            [right[0], up[0], back[0], 0.0],
-            [right[1], up[1], back[1], 0.0],
-            [right[2], up[2], back[2], 0.0],
-            [-dot(at, right), -dot(at, up), -dot(at, back), 1.0],
+            [right[0], up[0], z[0], 0.0],
+            [right[1], up[1], z[1], 0.0],
+            [right[2], up[2], z[2], 0.0],
+            [-dot(at, right), -dot(at, up), -dot(at, z), 1.0],
         ];
+        if raw {
+            let (to_clip, from_clip, far) = perspective_lh(near, far, fov, aspect, depth_inverted)?;
+            return Some(View { to_world, from_world, to_clip, from_clip, near: near as f32, far, fov: fov as f32, aspect: aspect as f32 });
+        }
         // The camera looks down its negative third axis; depth runs from 0
         // at the near plane to 1 at the far one, or the other way round.
         let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if inputs.depth_inverted {
+        let (a, b) = if depth_inverted {
             (near / (far - near), near * far / (far - near))
         } else {
             (far / (near - far), near * far / (near - far))

@@ -1424,7 +1424,7 @@ impl Chain {
         token
     }
 
-    #[cfg(any())] // VODKA GAP: LMB test support (rrraw test fixtures, HostTexture::new_for_test, emit::RR_RAW) is not ported yet.
+    #[cfg(test)]
     fn self_issue(&mut self, observed: u32, inputs: Inputs, dither: bool) -> Option<Token> {
         let unexplained = self.title == TitleMode::Beer && !(dither && self.dither_by_guess) && self.slot_of(observed).is_none();
         unexplained.then(|| self.issue(observed, inputs))
@@ -2651,7 +2651,7 @@ pub fn present_row() -> Option<Row> {
     })
 }
 
-#[cfg(any())] // VODKA GAP: LMB test support (rrraw test fixtures, HostTexture::new_for_test, emit::RR_RAW) is not ported yet.
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2872,7 +2872,7 @@ mod tests {
         }
         assert!(!list.untouched());
         list.close();
-        host.wait_for_t4_test(&[&list]);
+        host.execute(&[&list]);
         let mut beer = beer();
         let submitted = submitted_boot_frame(&mut beer, frame);
         let work = beer.work(submitted).unwrap();

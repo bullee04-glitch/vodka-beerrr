@@ -6958,7 +6958,7 @@ struct Deferred {
     /// for (`crate::list`'s cut at such a write): its submission signals
     /// the host queue's fence right behind it ([`Host::submit`]).
     ends_at_write: bool,
-    /// Work to do once this list's submission has run, with its QueueFence
+    /// Work to do once this list's submission is signalled, with its QueueFence
     /// ([`HostList::after_signal`]).
     after_signal: Vec<Box<dyn FnOnce(QueueFence) + Send>>,
 }
@@ -7542,10 +7542,6 @@ struct Sent {
     layers: Vec<crate::cardzones::Layer>,
     /// How its lists were sent (`crate::cardzones::sent_at`).
     sent_at: crate::cardzones::Sending,
-    /// What to do once the flight has run, with the fence it was signalled
-    /// at: value of the signal behind its lists, callback (ported for Beer
-    /// RR from larp-more-better v0.8.1, GPL-3.0-or-later).
-    after: Vec<(u64, Box<dyn FnOnce(QueueFence) + Send>)>,
 }
 
 /// A successful signal behind a set of host lists on their actual execution
@@ -7557,8 +7553,6 @@ pub(crate) struct QueueFence {
     pub(crate) value: u64,
 }
 
-// Used by the Beer RR raw chain (`crate::rrraw`) once its passes are ported.
-#[allow(dead_code)]
 impl QueueFence {
     pub(crate) fn reached(self, completed: impl FnOnce(usize) -> u64) -> bool {
         let done = completed(self.queue);
@@ -8053,10 +8047,6 @@ enum Late {
     /// A fence signalled behind the flights before it, with a reference of
     /// its own: the title may release its last one before they land (#3033).
     Signal(crate::fence::FenceRef, u64),
-    /// Work of a list ([`HostList::after_signal`]) done once the flights
-    /// before it have run: the queue, the fence value signalled behind
-    /// them, and the callback.
-    After(usize, u64, Box<dyn FnOnce(QueueFence) + Send>),
 }
 
 struct Line {
@@ -9246,7 +9236,7 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
                 None
             }
             Late::Write(at, what, n, mark) => Some((flight.map(|(q, f)| (q, f, *mark)), at, what, n)),
-            Late::Signal(..) | Late::After(..) => None,
+            Late::Signal(..) => None,
         }));
         for (by, at, what, n) in writes {
             if *at >= address + bytes || address >= *at + *n {
@@ -12880,7 +12870,6 @@ impl Host {
                 Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
                 Late::Signal(fence, value) => crate::fence::set(fence.as_this(), value),
                 // The flights before it have run: the signal is behind them.
-                Late::After(queue, value, work) => work(QueueFence { queue, value }),
             }
         }
         if last > 0 {
@@ -13065,6 +13054,14 @@ impl Host {
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2], false, None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_t4_test(&self, runs: &[&HostList]) {
+        // Vodka 0.8.1 has no separate T4 queue. Synchronous execution waits
+        // for all the submitted work and delivers the same fence callbacks.
+        self.execute(runs);
+        unsafe { self.device.GetDeviceRemovedReason() }.expect("RR test device stayed live");
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
@@ -13563,8 +13560,6 @@ impl Host {
                 sent_at: sent.sent_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            let queue = sent.queue;
-            items.extend(sent.after.into_iter().map(move |(value, work)| Late::After(queue, value, work)));
             *flying >= LATE_MOST
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -13676,8 +13671,6 @@ impl Host {
                 sent_at: sent.sent_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            let queue = sent.queue;
-            items.extend(sent.after.into_iter().map(move |(value, work)| Late::After(queue, value, work)));
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
@@ -14343,7 +14336,6 @@ impl Host {
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs = Vec::new();
             let mut writes = Vec::new();
-            let mut after = Vec::new();
             let mut group = 0;
             for list in runs {
                 if list.has_dirty(DIRTY_CARD_CLOSED) {
@@ -14370,12 +14362,17 @@ impl Host {
                     let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
                     Some((at, at.saturating_add(span)))
                 }));
-                // Each write and after-signal callback counts from the signal
-                // behind its list's group.
+                // Each write counts from the signal behind its list's group.
                 let mark = marks.get(group).copied().unwrap_or(fence);
                 writes.extend(deferred.writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)));
-                after.extend(std::mem::take(&mut deferred.after_signal).into_iter().map(|work| (mark, work)));
                 group += usize::from(deferred.ends_at_write);
+                let callbacks = std::mem::take(&mut deferred.after_signal);
+                drop(deferred);
+                // Publish in submission order, outside the per-list lock. The
+                // consumer checks the fence before examining GPU readbacks.
+                for work in callbacks {
+                    work(QueueFence { queue, value: fence });
+                }
             }
             let prep_us = (prepared - started).saturating_sub(settled).as_micros() as u64;
             SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
@@ -14395,7 +14392,6 @@ impl Host {
                 touch,
                 layers: crate::cardzones::layers_sent(runs.len(), queue),
                 sent_at: crate::cardzones::sent_at(),
-                after,
             };
             sendprep::sent(&sent, runs.len());
             working(was_working);
@@ -14505,6 +14501,13 @@ impl Host {
                 }
             }
             let _ = (i, started);
+        }
+        let queue = crate::queues::GRAPHICS;
+        for list in runs {
+            let callbacks = std::mem::take(&mut list.deferred().after_signal);
+            for work in callbacks {
+                work(QueueFence { queue, value: submitted[queue] });
+            }
         }
         cut_executed.fire();
         crate::cardzones::layers_unread();
@@ -15400,10 +15403,8 @@ impl HostList {
         self.gpu_work.load(Ordering::Relaxed) != GPU_EMPTY
     }
 
-    /// Work to do once this list's submission has run, given the fence it was
-    /// signalled at (ported for Beer RR from larp-more-better v0.8.1,
-    /// GPL-3.0-or-later). Done on the thread that lands the submission.
-    #[allow(dead_code)]
+    /// Publish the submission fence in queue order. The callback must check
+    /// completion before reading GPU data (larp-more-better 0.8.1, GPL-3.0-or-later).
     pub(crate) fn after_signal(&self, work: impl FnOnce(QueueFence) + Send + 'static) {
         let mut deferred = self.deferred();
         deferred.after_signal.push(Box::new(work));
@@ -15570,6 +15571,12 @@ impl HostList {
     /// texture for the order between the host queues ([`Touch`]), as
     /// written where the entry says so.
     pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
+        if crate::rrraw::armed() && !copy.pooled()
+            && !matches!(layout, crate::barriers::LAYOUT_KEEP | crate::barriers::LAYOUT_UNDEFINED)
+            && crate::barriers::subresource_in_range(copy.shape(), sub, 0)
+        {
+            copy.note_recorded_layout0(layout);
+        }
         self.mark_dirty(DIRTY_NAMED | DIRTY_ENTRIES);
         let mut session = self.record.session();
         session.named(|named| {
@@ -15660,16 +15667,42 @@ impl HostList {
         self.layout_from(copy, 0, Some(initial)).filter(|&layout| layout != LAYOUT_KEEP)
     }
 
+    /// Overlay a closed predecessor's final layouts in submission order.
+    pub(crate) fn raw_surface_prefix_layouts(&self, views: &mut crate::rrraw::guides::surfaces::PrefixLayouts) {
+        if views.is_empty() || !self.has_dirty(DIRTY_ENTRIES) {
+            return;
+        }
+        self.record.session().entries(|entries| {
+            for (copy, sub, layout) in entries.iter() {
+                if *layout == crate::barriers::LAYOUT_KEEP || !crate::barriers::subresource_in_range(copy.shape(), *sub, 0) {
+                    continue;
+                }
+                for (view, prior) in &mut *views {
+                    if std::sync::Arc::ptr_eq(view, copy) {
+                        *prior = Some(*layout);
+                    }
+                }
+            }
+        });
+    }
+
     /// As [`HostList::layout_of_now`] for unpooled DLSS-RR guide targets
-    /// (Beer RR, from larp-more-better v0.8.1, GPL-3.0-or-later).
-    /// VODKA GAP: the recorded-layout fallback across open lists is not
-    /// ported; this is the plain per-list layout.
+    /// (Beer RR, from larp-more-better v0.8.1, GPL-3.0-or-later). An earlier
+    /// G-buffer producer can have recorded its barriers before submission.
     pub(crate) fn guide_layout_of_now(
         &self,
         copy: &std::sync::Arc<crate::resource::HostTexture>,
         subresource: u32,
     ) -> Option<u32> {
-        self.layout_of_now(copy, subresource)
+        let resolved = self.layout_of_now(copy, subresource)?;
+        if subresource == 0 && !copy.pooled() && resolved == crate::barriers::LAYOUT_UNDEFINED
+            && !(self.has_dirty(DIRTY_ENTRIES) && self.record.session().entries(|entries| {
+                entries.iter().any(|(held, _, _)| std::sync::Arc::ptr_eq(held, copy))
+            }))
+        {
+            return Some(copy.recorded_layout0());
+        }
+        Some(resolved)
     }
 
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
@@ -19151,6 +19184,7 @@ impl Host {
             if state != D3D12_RESOURCE_STATE_PRESENT {
                 list.ResourceBarrier(&[transition(&back, state, D3D12_RESOURCE_STATE_PRESENT)]);
             }
+            crate::rrraw::present(copy);
             crate::cardzones::layer_close(list);
             copy.close();
             let flown = match slot {

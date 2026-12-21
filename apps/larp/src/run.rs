@@ -75,6 +75,10 @@ pub fn run(
     if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
     }
+    // Beer RR: sample the TLS-containing check sites now, while the
+    // original prepared bytes are still available; the arm happens after
+    // the upscaler and settings hooks are known (it owns what it sampled).
+    let rr_boot = larp_hle::rrtitle::loaded(&image, &prepared);
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -328,8 +332,10 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
-    // Beer RR Phase 1a: read-only title-site verification (nothing placed yet).
-    larp_hle::rrtitle::verify_at_boot(image.base());
+    // Beer RR: verify every site; arm only when LARP_RR_RAW_READY=1 and the
+    // host gates pass (otherwise a dry run that logs its masks).
+    // SAFETY: the image is this boot's mapped image, before the title runs.
+    unsafe { larp_hle::rrtitle::arm_at_boot(rr_boot, rr_at_start, || Ok(())) }.map_err(anyhow::Error::msg)?;
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::population(&hash, image.base());

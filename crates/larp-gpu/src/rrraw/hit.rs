@@ -1,4 +1,3 @@
-#![allow(dead_code)] // Phase 1b: the raw chain is not wired into the passes yet.
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};

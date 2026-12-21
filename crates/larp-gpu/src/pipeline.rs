@@ -127,8 +127,7 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
-    /// The Beer RR raw variant of a raw program ([`Shader::rr_raw_program`]).
-    /// Made with the lowering hooks (Phase 1b, next step).
+    /// Only the boot keep mask is retained here. Other masks use the disk cache.
     rr_raw: OnceLock<Option<Translated>>,
 }
 
@@ -370,48 +369,46 @@ impl Shader {
         result.as_ref()
     }
 
-    /// Whether this program is one the Beer RR raw chain translates
+    /// The program hash if it is one the Beer RR raw chain translates
     /// (larp-more-better v0.8.1, GPL-3.0-or-later).
-    pub(crate) fn rr_raw_program(&self) -> bool {
-        u64::from_str_radix(&self.hash, 16).is_ok_and(larp_shader::emit::rr_raw)
+    pub(crate) fn rr_raw_program(&self) -> Option<u64> {
+        self.rr_raw_container().map(|(hash, _)| hash)
     }
 
-    /// Whether this boot prepares raw variants: the flag asked and arming
-    /// has not failed ([`crate::rrraw::state::preparing`]).
-    pub(crate) fn rr_raw_wanted() -> bool {
-        crate::rrraw::state::preparing()
-    }
-
-    /// The Beer RR raw translation, made on first use (larp-more-better
-    /// v0.8.1, GPL-3.0-or-later). Not yet consumed: the raw sibling
-    /// pipelines land with the pipeline/host port.
-    #[allow(dead_code)]
-    pub(crate) fn rr_raw_translated(&self) -> Option<&Translated> {
-        self.rr_raw
-            .get_or_init(|| {
-                if !Self::rr_raw_wanted() || !self.rr_raw_program() {
-                    return None;
-                }
-                let raw = larp_shader::emit::RrRaw { keep: crate::rrraw::state::boot_keep() };
-                self.rr_raw_translate(raw)
-            })
-            .as_ref()
-    }
-
-    fn rr_raw_translate(&self, raw: larp_shader::emit::RrRaw) -> Option<Translated> {
-        use larp_shader::{Container, FourCC};
-        let programs = Container::parse(&self.container)
-            .ok()
-            .and_then(|c| c.part(FourCC::DXIL).map(|part| part.data.to_vec()))
-            .and_then(|data| larp_shader::native_programs(&data).ok())
-            .unwrap_or_default();
-        match larp_shader::emit::translate_rr_raw(&self.container, raw) {
-            Ok(host) => Some(native_half(host, programs)),
-            Err(e) => {
-                tracing::warn!(error = %e, hash = %self.hash, "shader: the Beer RR raw variant did not translate");
-                None
-            }
+    fn rr_raw_container(&self) -> Option<(u64, larp_shader::Container<'_>)> {
+        let hash = u64::from_str_radix(&self.hash, 16).ok()?;
+        if !larp_shader::emit::rr_raw(hash) {
+            return None;
         }
+        // Match the emitter's hash of the declared DXBC bytes, even for replay
+        // inputs where the name was supplied separately from the container.
+        let c = larp_shader::Container::parse(&self.container)
+            .inspect_err(|e| tracing::warn!(hash = %self.hash, error = %e, "rr raw variant: invalid container"))
+            .ok()?;
+        (larp_shader::emit::key::program_id(c.raw) == hash).then_some((hash, c))
+    }
+
+    /// The raw program when this boot prepares raw variants: the flag asked
+    /// and arming has not failed ([`crate::rrraw::state::preparing`]).
+    pub(crate) fn rr_raw_wanted(&self) -> Option<u64> {
+        crate::rrraw::state::preparing().then(|| self.rr_raw_program()).flatten()
+    }
+
+    /// The Beer RR raw translation at the boot keep mask, made on first use.
+    pub(crate) fn rr_raw_translated(&self) -> Option<&Translated> {
+        timed(&self.rr_raw, || self.rr_raw_translated_for(crate::rrraw::state::boot_keep()))
+    }
+
+    /// The Beer RR raw translation at `keep` (larp-more-better v0.8.1,
+    /// GPL-3.0-or-later).
+    pub(crate) fn rr_raw_translated_for(&self, keep: u16) -> Option<Translated> {
+        let (_, c) = self.rr_raw_container()?;
+        let _zone = larp_tracy::zone!("shader translation (rr raw variant)", "{}", self.hash);
+        translate_rr_raw(&c, keep)
+            .inspect_err(|e| {
+                tracing::warn!(hash = %self.hash, keep, error = %e, "rr raw variant: does not translate, the stock program stays bound");
+            })
+            .ok()
     }
 
     #[cold]
@@ -919,6 +916,18 @@ fn translate(
     } else {
         crate::shader_cache::host_shader(container)?
     };
+    Ok(native_half(host, programs))
+}
+
+/// Raw siblings keep their DXIL in `host` and never reload from the stock slot.
+fn translate_rr_raw(c: &larp_shader::Container<'_>, keep: u16) -> Result<Translated, String> {
+    let part = c.part(larp_shader::FourCC::DXIL).ok_or("missing DXIL part")?;
+    let programs = larp_shader::native_programs(part.data).map_err(|e| e.to_string())?;
+    if !programs.iter().any(|p| p.stage == larp_shader::HwStage::Cs) {
+        return Err("missing native compute program".into());
+    }
+    crate::descriptor::host::probe_view_limit();
+    let host = crate::shader_cache::host_shader_rr_raw(c.raw, larp_shader::emit::RrRaw { keep })?;
     Ok(native_half(host, programs))
 }
 
@@ -1457,6 +1466,7 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
+mod dual;
 pub(crate) mod evidence;
 pub use evidence::{evidence_device, evidence_prepare, install_evidence};
 mod created;
@@ -1809,6 +1819,34 @@ mod shed_tests {
             KEPT[3].fetch_sub(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
     }
+    #[test]
+    fn rr_raw_requires_the_named_container_and_a_native_program() {
+        let mut bytes = [0u8; 32];
+        bytes[..4].copy_from_slice(b"DXBC");
+        bytes[24..28].copy_from_slice(&32u32.to_le_bytes());
+        let mut candidate = shader("compute", &bytes, None, None);
+        candidate.hash = format!("{:016x}", larp_shader::emit::RR_RAW[3]);
+        assert_eq!(candidate.rr_raw_program(), None);
+        assert!(candidate.rr_raw_translated_for(0x244).is_none());
+        assert!(candidate.rr_raw.get().is_none());
+        let c = larp_shader::Container::parse(&bytes).unwrap();
+        assert!(matches!(translate_rr_raw(&c, 0x444), Err(e) if e == "missing DXIL part"));
+
+        // XDAT ends before its entry count. A failed native parse must not
+        // silently produce a translation with an empty resource list.
+        let mut truncated = bytes.to_vec();
+        truncated[24..28].copy_from_slice(&72u32.to_le_bytes());
+        truncated[28..32].copy_from_slice(&1u32.to_le_bytes());
+        truncated.extend(36u32.to_le_bytes());
+        truncated.extend(b"DXIL");
+        truncated.extend(28u32.to_le_bytes());
+        truncated.extend([0; 24]);
+        truncated.extend(b"XDAT");
+        let c = larp_shader::Container::parse(&truncated).unwrap();
+        let error = larp_shader::native_programs(&truncated[44..]).unwrap_err();
+        assert!(matches!(translate_rr_raw(&c, 0x444), Err(e) if e == error.to_string()));
+    }
+
     #[test]
     fn shared_translation_keeps_one_identity_across_readers_and_shedding() {
         let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());

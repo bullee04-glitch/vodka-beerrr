@@ -785,13 +785,13 @@ pub(crate) fn note_predicated_capture() {
     PREDICATED_CAPTURES.fetch_add(1, Relaxed);
 }
 
-#[cfg(any())] // VODKA GAP: the LMB test infrastructure is not ported yet.
+#[cfg(test)]
 pub(crate) fn test_owners_copy() -> Arc<HostTexture> {
     let texture = super::super::stable_texture([2, 2], DXGI_FORMAT_R32_UINT).unwrap();
     Arc::new(HostTexture::new_for_test(texture, barriers::LAYOUT_COMMON))
 }
 
-#[cfg(any())] // VODKA GAP: the LMB test infrastructure is not ported yet.
+#[cfg(test)]
 pub(crate) fn test_capture_owners(key: FrameKey) {
     captured(key, |held| {
         held.water_owners_seen = true;
@@ -799,7 +799,7 @@ pub(crate) fn test_capture_owners(key: FrameKey) {
     });
 }
 
-#[cfg(any())] // VODKA GAP: the LMB test infrastructure is not ported yet.
+#[cfg(test)]
 pub(crate) fn test_has_owners(key: FrameKey) -> bool {
     take(key).water_owners.is_some()
 }
@@ -1120,7 +1120,7 @@ pub(crate) fn eye_origin_from_hint(camera: &Camera, hint: &[[f32; 4]; 4]) -> Opt
     (most > 0.5 && least <= 0.05 && least * 4.0 < most).then_some(best)
 }
 
-#[cfg(any())] // VODKA GAP: the LMB test infrastructure is not ported yet.
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::rrraw::energy::{
@@ -1162,12 +1162,7 @@ mod tests {
         let resource = crate::rrraw::stable_texture([8, 4], DXGI_FORMAT_R16G16_FLOAT).unwrap();
         let copy = Arc::new(HostTexture::new_for_test(resource, barriers::LAYOUT_UNDEFINED));
         let view = TitleView::of_copy(copy.clone(), Kind::Shader);
-        let record = |list: &HostList, before, after| {
-            let [mut barrier, _] = barriers::around(view.resource(), [0; 6], before, barriers::ACCESS_SHADER_RESOURCE);
-            barrier.layout[1] = after;
-            list.stated_all(std::slice::from_ref(&copy), &[barrier], &[(0, false)], false);
-        };
-        record(&producer, barriers::LAYOUT_UNDEFINED, SHADER_RESOURCE);
+        producer.stated(&copy, [0; 6], SHADER_RESOURCE, false);
         let mut prefix = vec![(copy.clone(), None)];
         producer.raw_surface_prefix_layouts(&mut prefix);
         assert_eq!(prefix[0].1, Some(SHADER_RESOURCE));
@@ -1176,7 +1171,7 @@ mod tests {
         submitted(key, Arc::new(prefix.clone()), || {
             assert_eq!(request.facts(&evaluate).layout, Some(SHADER_RESOURCE));
         });
-        record(&producer, SHADER_RESOURCE, barriers::LAYOUT_UNDEFINED);
+        producer.stated(&copy, [0; 6], barriers::LAYOUT_UNDEFINED, false);
         producer.raw_surface_prefix_layouts(&mut prefix);
         submitted(key, Arc::new(prefix), || {
             assert_eq!(request.facts(&evaluate).layout, Some(barriers::LAYOUT_UNDEFINED));
@@ -1345,24 +1340,20 @@ mod tests {
         let mut f = Fixture::new();
         let texture = f.texture([1, 1], DXGI_FORMAT_R32_UINT, 4, &[0; 4], READ, true);
         let [enter, leave] = bracket(&texture, Use::Write, SHADER_RESOURCE);
+        // A resting resource's incoming scope follows the run's barrier mode:
+        // scoped barriers name the exact layout's access, legacy ones COMMON.
+        let scoped = barriers::scoped_barriers();
+        let (resting_sync, resting_access) = if scoped {
+            (barriers::SYNC_ALL_SHADING, barriers::ACCESS_SHADER_RESOURCE)
+        } else {
+            (barriers::SYNC_ALL, barriers::ACCESS_COMMON)
+        };
         assert_eq!(enter.layout, [SHADER_RESOURCE, UNORDERED]);
-        assert_eq!(
-            enter.access,
-            [
-                barriers::ACCESS_SHADER_RESOURCE,
-                barriers::ACCESS_UNORDERED_ACCESS
-            ],
-        );
+        assert_eq!(enter.access, [resting_access, barriers::ACCESS_UNORDERED_ACCESS]);
         assert_eq!(leave.layout, [UNORDERED, SHADER_RESOURCE]);
-        assert_eq!(
-            leave.access,
-            [
-                barriers::ACCESS_UNORDERED_ACCESS,
-                barriers::ACCESS_SHADER_RESOURCE
-            ],
-        );
-        assert_eq!(enter.sync[1], barriers::SYNC_ALL_SHADING);
-        assert_eq!(leave.sync, [barriers::SYNC_ALL_SHADING; 2]);
+        assert_eq!(leave.access, [barriers::ACCESS_UNORDERED_ACCESS, resting_access]);
+        assert_eq!(enter.sync, [barriers::SYNC_ALL, barriers::SYNC_ALL_SHADING]);
+        assert_eq!(leave.sync, [barriers::SYNC_ALL_SHADING, resting_sync]);
         assert_eq!(enter.sub, [0; 6]);
         assert_eq!(enter.resource(), texture.as_raw());
         assert_eq!(leave.resource(), texture.as_raw());
@@ -1381,7 +1372,11 @@ mod tests {
             leave.access,
             [
                 barriers::ACCESS_SHADER_RESOURCE,
-                barriers::ACCESS_UNORDERED_ACCESS
+                if scoped {
+                    barriers::ACCESS_UNORDERED_ACCESS
+                } else {
+                    barriers::ACCESS_COMMON
+                }
             ],
         );
     }

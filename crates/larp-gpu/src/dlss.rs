@@ -283,6 +283,12 @@ pub fn render_thread_hooked() {
     RENDER_THREAD.store(true, Relaxed);
 }
 
+/// Whether the title's frame reset has been hooked
+/// ([`reset_hooked`] was called): the Beer RR boot gate needs it.
+pub fn reset_request_hooked() -> bool {
+    RESET_REQUEST.load(Relaxed) != 0
+}
+
 /// Neither DLSS nor FSR can answer in this run: why, for [`status`].
 pub fn not_used(why: &str) {
     let _ = NOT_USED.set(why.to_owned());
@@ -347,6 +353,7 @@ fn taken() -> u64 {
 /// first test (module comment), and at every frame until the reset has
 /// taken it.
 pub fn render_frame_begins() {
+    crate::rrraw::guides::surfaces::render_frame_begins();
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
     if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
@@ -1080,6 +1087,55 @@ pub(crate) fn dispatch_sizes() -> Option<[u32; 4]> {
 
 /// The actively dispatched `(render, output)` dimensions, if any
 /// (from larp-more-better v0.8.1, GPL-3.0-or-later).
+pub(crate) fn raw_render() -> Option<[u32; 2]> {
+    let [rw, rh, ..] = dispatch_sizes()?;
+    (rw > 0 && rh > 0).then_some([rw, rh])
+}
+
+/// Converts a float matrix of the frame generator's view into the packed
+/// f32 the RR camera path uses (Beer RR, from larp-more-better v0.8.1,
+/// GPL-3.0-or-later).
+fn gpu_camera_matrices(
+    cam: crate::rrhit::GpuCamera,
+    render: [u32; 2],
+    planes: [f32; 2],
+    fov: f32,
+    depth_inverted: bool,
+) -> Option<[[[f32; 4]; 4]; 2]> {
+    if planes.iter().any(|p| p.is_nan()) || render[0] == 0 || render[1] == 0 {
+        return None;
+    }
+    let near = f64::from(planes[0].min(planes[1]));
+    let far = f64::from(planes[0].max(planes[1]));
+    let aspect = if cam.scale[0] > 0.0 && cam.scale[1] > 0.0 {
+        f64::from(cam.scale[1] / cam.scale[0])
+    } else {
+        f64::from(render[0]) / f64::from(render[1])
+    };
+    let (to_clip_f64, _, _) = crate::dlssfg::perspective_lh(near, far, f64::from(fov), aspect, depth_inverted)?;
+    let to_clip = to_clip_f64.map(|row| row.map(|v| v as f32));
+    Some([cam.world_to_view_lh, to_clip])
+}
+
+/// Converts the trace pose through the same handedness and translation path
+/// as the stock resolve camera (Beer RR, from larp-more-better v0.8.1,
+/// GPL-3.0-or-later). The trace decoder has already converted the title's
+/// origin offset.
+pub(crate) fn raw_trace_camera_matrices(
+    camera: crate::rrraw::hit::Camera,
+    render: [u32; 2],
+    planes: [f32; 2],
+    fov: f32,
+    depth_inverted: bool,
+) -> Option<[[[f32; 4]; 4]; 2]> {
+    if (camera.projection[3][2] > 0.0) != depth_inverted {
+        return None;
+    }
+    let scale = [camera.projection[0][0], camera.projection[1][1]];
+    let camera = crate::rrhit::GpuCamera::from_rh_pose(camera.world_to_view, camera.position, scale)?;
+    gpu_camera_matrices(camera, render, planes, fov, depth_inverted)
+}
+
 pub(crate) fn live_sizes() -> Option<([u32; 2], [u32; 2])> {
     let [rw, rh, ow, oh] = dispatch_sizes()?;
     (rw > 0 && rh > 0 && ow > 0 && oh > 0).then_some(([rw, rh], [ow, oh]))
