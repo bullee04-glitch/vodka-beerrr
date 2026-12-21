@@ -1105,6 +1105,17 @@ pub(crate) fn peek_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipelin
     make::peek(&pipeline(this).host)
 }
 
+/// Whether `this`'s first stage is a raw RR program whose dispatches capture
+/// guide surfaces (larp-more-better v0.8.1, GPL-3.0-or-later).
+pub(crate) fn captures_rr_surfaces(this: This) -> bool {
+    !this.is_null()
+        && pipeline(this)
+            .shaders
+            .first()
+            .and_then(|shader| u64::from_str_radix(&shader.hash, 16).ok())
+            .is_some_and(crate::rrraw::guides::surfaces::captures)
+}
+
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
 /// program's variant in place of the program (`Shader::quad_translated`), or a
 /// pixel stage that kills by the mask where it has none, and the sample mask

@@ -238,6 +238,9 @@ impl Retained {
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
     words: Vec<u64>,
+    /// The bound pipeline dispatches into raw RR surface captures
+    /// (larp-more-better v0.8.1, GPL-3.0-or-later).
+    captures_surfaces: bool,
     /// COM objects (`Pipeline`, `Resource`, `Heap`, `Signature`, ...) referenced
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
@@ -313,6 +316,7 @@ impl Front {
             self.words = take_word_buf();
         }
         let recording = Arc::new(Recording::new(kind));
+        self.captures_surfaces = recording.surfaces.is_some() && crate::pipeline::captures_rr_surfaces(pipeline);
         self.recording = Some(recording);
         self.unrecorded.clear();
         self.has_work = false;
@@ -329,7 +333,18 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
-        self.has_work |= !is_pure_state_op(command[0]);
+        let op = command[0];
+        self.has_work |= !is_pure_state_op(op);
+        if op == Plain::SET_PIPELINE as u64 && self.recording.as_ref().is_some_and(|r| r.surfaces.is_some()) {
+            self.captures_surfaces = crate::pipeline::captures_rr_surfaces(command[1] as This);
+        }
+        let dispatch = op == Plain::DISPATCH as u64
+            || op == Plain::DISPATCH_X as u64
+            || op == Plain::EXECUTE_INDIRECT as u64;
+        if dispatch && self.captures_surfaces {
+            // Publish producer membership before the chunk can become runnable.
+            self.recording.as_ref().unwrap().surface_producer.store(true, Release);
+        }
         // Include the header in the same append. Only the following words count as arguments.
         command[0] |= (N as u64 - 1) << 16;
         self.words.extend_from_slice(&command);
@@ -1294,6 +1309,8 @@ pub(crate) struct Recording {
     surfaces: Option<FrameKey>,
     captures: Option<Arc<Mutex<surfaces::Held>>>,
     rr_prefix: std::sync::OnceLock<(FrameKey, Arc<surfaces::PrefixLayouts>)>,
+    /// A dispatch of this recording captured raw RR surfaces.
+    surface_producer: AtomicBool,
     inner: Mutex<Inner>,
     /// Translated to its end.
     done: AtomicBool,
@@ -1404,6 +1421,14 @@ impl Inner {
     }
 }
 
+fn publish_surfaces(recording: &Recording, sequence: u64) {
+    if recording.surface_producer.load(Acquire)
+        && let (Some(key), Some(captures)) = (recording.surfaces, recording.captures.as_ref())
+    {
+        surfaces::publish(key.submitted(sequence), captures);
+    }
+}
+
 impl Recording {
     fn new(kind: u32) -> Self {
         Self::with_surface_key(kind, surfaces::render_key())
@@ -1415,6 +1440,7 @@ impl Recording {
             surfaces,
             captures: surfaces.map(|_| Arc::new(Mutex::new(surfaces::Held::default()))),
             rr_prefix: std::sync::OnceLock::new(),
+            surface_producer: AtomicBool::new(false),
             inner: Mutex::new(Inner {
                 trace: (trace_us() != 0).then(Arc::<RecordingTrace>::default),
                 ..Inner::default()
@@ -2303,6 +2329,13 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
     };
     prefix.advance(&slots, &mut out, false);
     out.truncate(prefix.written);
+    // Beer RR: a producer's guide captures become visible to the frame's
+    // evaluate once its lists have translated (larp-more-better v0.8.1,
+    // GPL-3.0-or-later).
+    let sequence = crate::queue::presented() + 1;
+    for producer in slots.iter().flatten() {
+        publish_surfaces(producer, sequence);
+    }
     let total_us = (thin_t0.elapsed().as_micros() as u64).saturating_sub(send_us);
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
     if threshold != 0 && total_us >= threshold {
