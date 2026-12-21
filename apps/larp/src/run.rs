@@ -274,6 +274,7 @@ pub fn run(
     let settings = larp_hle::runtime::title().settings_file();
     let evidence = crate::evidence::begin(&settings, false)?;
     larp_hle::settings::load(settings);
+    tracing::info!("{}", larp_gpu::rrraw::arm_status_line());
     larp_loader::report_crashes();
     if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|value| value == "1") {
         if larp_loader::enable_parachute_guard(&hash, image.base()) {
