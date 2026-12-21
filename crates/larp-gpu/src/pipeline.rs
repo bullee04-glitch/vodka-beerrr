@@ -370,6 +370,50 @@ impl Shader {
         result.as_ref()
     }
 
+    /// Whether this program is one the Beer RR raw chain translates
+    /// (larp-more-better v0.8.1, GPL-3.0-or-later).
+    pub(crate) fn rr_raw_program(&self) -> bool {
+        u64::from_str_radix(&self.hash, 16).is_ok_and(larp_shader::emit::rr_raw)
+    }
+
+    /// Whether this boot prepares raw variants: the flag asked and arming
+    /// has not failed ([`crate::rrraw::state::preparing`]).
+    pub(crate) fn rr_raw_wanted() -> bool {
+        crate::rrraw::state::preparing()
+    }
+
+    /// The Beer RR raw translation, made on first use (larp-more-better
+    /// v0.8.1, GPL-3.0-or-later). Not yet consumed: the raw sibling
+    /// pipelines land with the pipeline/host port.
+    #[allow(dead_code)]
+    pub(crate) fn rr_raw_translated(&self) -> Option<&Translated> {
+        self.rr_raw
+            .get_or_init(|| {
+                if !Self::rr_raw_wanted() || !self.rr_raw_program() {
+                    return None;
+                }
+                let raw = larp_shader::emit::RrRaw { keep: crate::rrraw::state::boot_keep() };
+                self.rr_raw_translate(raw)
+            })
+            .as_ref()
+    }
+
+    fn rr_raw_translate(&self, raw: larp_shader::emit::RrRaw) -> Option<Translated> {
+        use larp_shader::{Container, FourCC};
+        let programs = Container::parse(&self.container)
+            .ok()
+            .and_then(|c| c.part(FourCC::DXIL).map(|part| part.data.to_vec()))
+            .and_then(|data| larp_shader::native_programs(&data).ok())
+            .unwrap_or_default();
+        match larp_shader::emit::translate_rr_raw(&self.container, raw) {
+            Ok(host) => Some(native_half(host, programs)),
+            Err(e) => {
+                tracing::warn!(error = %e, hash = %self.hash, "shader: the Beer RR raw variant did not translate");
+                None
+            }
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn translated_slow(&self) -> &Option<Translated> {
