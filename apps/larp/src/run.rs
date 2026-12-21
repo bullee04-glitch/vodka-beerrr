@@ -328,6 +328,8 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    // Beer RR Phase 1a: read-only title-site verification (nothing placed yet).
+    larp_hle::rrtitle::verify_at_boot(image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::population(&hash, image.base());

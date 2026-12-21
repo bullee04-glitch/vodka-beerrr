@@ -1,9 +1,10 @@
-//! Phase 0 skeleton of the Beer RR (raw reflections) state layer, ported
-//! from larp-more-better v0.8.1 (GPL-3.0-or-later; Beer lineage via Beer by
-//! Foxhound). Only the environment parsing, keep-mask guards and title-mode
-//! vocabulary live here for now; the pipeline/draw/dlss integration lands in
-//! Phase 1. Nothing in this module changes behavior while `LARP_RR_RAW` is
-//! unset: `preparing()` stays false and no call site consumes it yet.
+//! Beer RR (raw reflections) state layer, ported from larp-more-better
+//! v0.8.1 (GPL-3.0-or-later; Beer lineage via Beer by Foxhound). Phase 0
+//! carried the environment parsing, keep-mask guards and title-mode
+//! vocabulary; Phase 1a adds the boot arm decision (`arm`, handed from the
+//! title-state owner in `larp-hle::rrtitle`). The pipeline/draw/dlss
+//! integration (Chain, ledger, tokens) lands in later Phase 1 steps.
+//! Nothing here changes behavior while `LARP_RR_RAW` is unset.
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -81,8 +82,6 @@ impl ArmReport {
         self.sites == Self::ALL_SITES && self.hooks == self.title.hooks()
     }
 
-    // Used by the Phase 1 arming path; Phase 0 only reads back via `from_bits`.
-    #[allow(dead_code)]
     fn bits(self) -> u32 {
         u32::from(self.sites) | u32::from(self.hooks) << 8 | (self.title as u32) << 16
     }
@@ -281,6 +280,7 @@ impl Token {
 static ARMED: AtomicBool = AtomicBool::new(false);
 static ARM_DECIDED: AtomicBool = AtomicBool::new(false);
 static ARM_BITS: AtomicU32 = AtomicU32::new(0);
+static BEER_BOOT: AtomicBool = AtomicBool::new(false);
 
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
@@ -321,9 +321,44 @@ pub fn requested() -> bool {
 }
 
 /// Whether this boot is armed: the flag asked for it and the title-state report was complete.
-/// Phase 0 never arms (no title-state owner yet), so this is always false here.
 pub fn armed() -> bool {
     ARMED.load(Relaxed)
+}
+
+/// Whether this boot armed in Beer mode (raw on every frame, never asks).
+pub fn beer_boot() -> bool {
+    BEER_BOOT.load(Relaxed)
+}
+
+/// Arms the raw state for this boot from the title-state owner's report;
+/// false leaves every token stock. Phase 1a adaptation of LMB's `arm`:
+/// the decided/armed flags and the `LARP_RR_RAW_ARM` line land now, the
+/// Chain/ledger (sibling and host-PSO counts) with the pipeline in Phase 1b+.
+pub fn arm(report: ArmReport) -> bool {
+    arm_when(requested(), report)
+}
+
+fn arm_when(asked: bool, report: ArmReport) -> bool {
+    if !asked {
+        return false;
+    }
+    let armed = report.complete();
+    let reason = if armed { "ok" } else { report.reason };
+    let wanted = wanted_at_boot(mode(), report.title);
+    ARM_BITS.store(report.bits(), Relaxed);
+    BEER_BOOT.store(armed && report.title == TitleMode::Beer && wanted, Relaxed);
+    ARMED.store(armed, Relaxed);
+    ARM_DECIDED.store(true, Relaxed);
+    tracing::info!("{}", arm_line(armed, report, 0, 0, reason));
+    armed
+}
+
+fn wanted_at_boot(mode: Mode, title: TitleMode) -> bool {
+    match title {
+        TitleMode::Hooks => mode == Mode::Wanted,
+        TitleMode::Full => false,
+        TitleMode::Beer => mode != Mode::Off,
+    }
 }
 
 /// Whether raw programs and passes are to be made: the flag asked for them and arming has not failed.
@@ -351,9 +386,11 @@ fn arm_line(ok: bool, report: ArmReport, siblings: u32, host_pso: u32, reason: &
     )
 }
 
-/// The boot arm status in LMB's log format. Phase 0 has no title-state owner,
-/// so nothing is ever armed: `ok=0` with `reason=not_asked` when the flag is
-/// unset, `reason=phase0_not_yet_armed` when it is set.
+/// The boot arm status in LMB's log format: a pre-arm snapshot for the
+/// boot log (`arm` itself logs the authoritative line when the owner
+/// reports). `reason` is `not_asked` when the flag is unset,
+/// `not_yet_armed` before the owner reports, `refused` after a refusing
+/// report (the arm line already logged the detail).
 pub fn arm_status_line() -> String {
     let bits = ARM_BITS.load(Relaxed);
     let stored = ArmReport::from_bits(bits);
@@ -367,8 +404,10 @@ pub fn arm_status_line() -> String {
         "ok"
     } else if !requested() {
         "not_asked"
+    } else if ARM_DECIDED.load(Relaxed) {
+        "refused"
     } else {
-        "phase0_not_yet_armed"
+        "not_yet_armed"
     };
     arm_line(ok, report, 0, 0, reason)
 }
@@ -474,6 +513,22 @@ mod tests {
         assert_eq!(parse_title_env(Some(" beer ")), Some(TitleMode::Beer));
         assert_eq!(parse_title_env(Some("FULL")), Some(TitleMode::Full));
         assert_eq!(parse_title_env(Some("hooks")), Some(TitleMode::Hooks));
+    }
+
+    #[test]
+    fn wanted_at_boot_modes() {
+        assert!(wanted_at_boot(Mode::Wanted, TitleMode::Beer));
+        assert!(wanted_at_boot(Mode::Arm, TitleMode::Beer));
+        assert!(!wanted_at_boot(Mode::Off, TitleMode::Beer));
+        assert!(wanted_at_boot(Mode::Wanted, TitleMode::Hooks));
+        assert!(!wanted_at_boot(Mode::Arm, TitleMode::Hooks));
+        assert!(!wanted_at_boot(Mode::Wanted, TitleMode::Full));
+    }
+
+    #[test]
+    fn arm_when_unasked_stays_unarmed() {
+        let report = ArmReport { sites: ArmReport::ALL_SITES, hooks: 0, title: TitleMode::Beer, reason: "ok" };
+        assert!(!arm_when(false, report));
     }
 
     #[test]

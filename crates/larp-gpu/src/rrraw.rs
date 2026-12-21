@@ -8,6 +8,8 @@
 
 pub mod state;
 
+pub use state::{ArmReport, TitleMode};
+
 /// Whether `LARP_RR_RAW` asks for an armed boot (`1` or `arm`).
 pub fn requested() -> bool {
     state::requested()
@@ -24,4 +26,16 @@ pub fn preparing() -> bool {
 /// The boot arm status in LMB's `LARP_RR_RAW_ARM` log format.
 pub fn arm_status_line() -> String {
     state::arm_status_line()
+}
+
+/// Arms the raw state for this boot from the title-state owner's report
+/// (Phase 1a: only the arm decision and its log line; the chain/ledger
+/// siblings follow in Phase 1b+).
+pub fn arm(report: ArmReport) -> bool {
+    state::arm(report)
+}
+
+/// Whether this boot armed in Beer mode (raw on every frame, never asks).
+pub fn beer_boot() -> bool {
+    state::beer_boot()
 }
