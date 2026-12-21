@@ -15613,6 +15613,18 @@ impl HostList {
         })
     }
 
+    /// The layout of a texture of one subresource at this point of the
+    /// list's recording (from larp-more-better v0.8.1, GPL-3.0-or-later).
+    pub(crate) fn layout_now(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+    ) -> Option<u32> {
+        if copy.shape() != [1, 1, 1] {
+            return None;
+        }
+        self.layout_of_now(copy, 0)
+    }
+
     /// As [`HostList::layout_of_now`], starting from `prefix` when the copy
     /// has no layout of its own yet (the Beer RR guides; from
     /// larp-more-better v0.8.1, GPL-3.0-or-later).

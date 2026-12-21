@@ -6,20 +6,19 @@
 //! consumed by any pass. Phase 1 re-hosts the raw pipeline (shader emit,
 //! pipeline siblings, draw tokens, DLSS guides) on Vodka's packed-RR model.
 
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
 use crate::resource::HostTexture;
 
 pub(crate) mod distance;
 pub(crate) mod energy;
+pub(crate) mod guides;
 pub(crate) mod hit;
 pub(crate) mod indirect;
 pub(crate) mod layers;
 pub mod state;
-// `guides/` (mod, surfaces, glass, water, specular_motion) is copied but not
-// declared yet: it needs the `rrhit` port (`GpuCamera`), residency priorities,
-// and the barrier helpers (`record_textures7`, `flush`, `LAYOUT_KEEP`,
-// `Buffer::whole`). Gaps listed in the performance log; declared once ported.
 
-pub use state::{ArmReport, TitleMode};
+pub use state::{ArmReport, TitleMode, armed};
 
 /// A raw reflection binding lies in shared pool memory (larp-more-better
 /// v0.8.1, GPL-3.0-or-later).
@@ -28,6 +27,24 @@ pub(super) const SHARED_BINDING: &str = "a raw reflection binding lies in shared
 /// Refuses a binding whose host copy lies in the alias pool's shared heap.
 pub(super) fn require_own(copy: &HostTexture) -> Result<(), &'static str> {
     if copy.pooled() { Err(SHARED_BINDING) } else { Ok(()) }
+}
+
+/// Set when the evaluate being recorded reads raw colour (larp-more-better
+/// v0.8.1, GPL-3.0-or-later); the Chain port drives it.
+static EVAL_RAW: AtomicBool = AtomicBool::new(false);
+
+/// Whether the evaluate being recorded takes its hit distance from the raw
+/// chain instead of the resolve snapshot (larp-more-better v0.8.1,
+/// GPL-3.0-or-later).
+pub(crate) fn replaces_hit() -> bool {
+    armed() && (state::boot_mode() || EVAL_RAW.load(Relaxed))
+}
+
+/// Whether the resolve snapshot of the stock hit distance has no reader this
+/// frame. VODKA GAP: the token ring is not ported, so this is
+/// [`replaces_hit`] without the token's `raw` check.
+pub(crate) fn replaces_snapshot() -> bool {
+    replaces_hit()
 }
 
 /// Whether `LARP_RR_RAW` asks for an armed boot (`1` or `arm`).

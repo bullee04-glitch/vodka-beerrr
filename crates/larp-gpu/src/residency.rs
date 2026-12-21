@@ -271,6 +271,57 @@ fn wait_for_untimed(fence: &ID3D12Fence, value: u64) {
 
 /// For the line of `crate::made`: textures made resident asynchronously,
 /// enqueues refused, views that waited, queue waits.
+/// WDDM residency priority of a resource (from larp-more-better v0.8.1,
+/// GPL-3.0-or-later): the Beer RR guides are made `Critical`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Priority {
+    Critical,
+    Elevated,
+    Low,
+}
+
+impl Priority {
+    pub(crate) const fn raw(self) -> D3D12_RESIDENCY_PRIORITY {
+        match self {
+            // Strictly above WDDM's NORMAL, below HIGH.
+            Self::Critical => D3D12_RESIDENCY_PRIORITY_HIGH,
+            Self::Elevated => D3D12_RESIDENCY_PRIORITY(0x9000_0000_u32 as i32),
+            Self::Low => D3D12_RESIDENCY_PRIORITY_LOW,
+        }
+    }
+}
+
+/// Sets the WDDM residency priority of a committed resource (not of a
+/// placed one: its heap's) (from larp-more-better v0.8.1, GPL-3.0-or-later).
+pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, priority: Priority) {
+    let Ok(device1) = device.cast::<ID3D12Device1>() else {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::info!("residency: ID3D12Device1 unavailable; leaving default residency priorities");
+        }
+        return;
+    };
+    let Ok(pageable) = resource.cast::<ID3D12Pageable>() else { return };
+    let objects = [Some(pageable)];
+    let priorities = [priority.raw()];
+    // SAFETY: `objects` and `priorities` are valid 1-element arrays backed by a live pageable.
+    match unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) } {
+        Ok(()) => {}
+        Err(e) if e.code() == windows::Win32::Foundation::E_NOTIMPL || e.code() == windows::Win32::Foundation::E_NOINTERFACE => {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::info!(error = %e, "residency: SetResidencyPriority unsupported; leaving default priorities");
+            }
+        }
+        Err(e) => {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::debug!(error = %e, ?priority, "residency: SetResidencyPriority failed (said once)");
+            }
+        }
+    }
+}
+
 pub(crate) fn async_counts() -> [u64; 4] {
     ASYNC_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed))
 }

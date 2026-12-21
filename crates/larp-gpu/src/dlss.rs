@@ -1078,6 +1078,21 @@ pub(crate) fn dispatch_sizes() -> Option<[u32; 4]> {
     (bits != 0).then(|| unpack_sizes(bits))
 }
 
+/// The actively dispatched `(render, output)` dimensions, if any
+/// (from larp-more-better v0.8.1, GPL-3.0-or-later).
+pub(crate) fn live_sizes() -> Option<([u32; 2], [u32; 2])> {
+    let [rw, rh, ow, oh] = dispatch_sizes()?;
+    (rw > 0 && rh > 0 && ow > 0 && oh > 0).then_some(([rw, rh], [ow, oh]))
+}
+
+/// Whether DLSS Ray Reconstruction is actively denoising this run.
+/// VODKA GAP: LMB also checks the G-buffer watch and a broken flag; Vodka
+/// has the packed RR readiness instead (from larp-more-better v0.8.1,
+/// GPL-3.0-or-later).
+pub fn rr_active() -> bool {
+    crate::rr::ready()
+}
+
 /// Wait for the actual dispatch size when an upscaler is running.
 pub(crate) fn output_size() -> Option<(u32, u32)> {
     if on() {

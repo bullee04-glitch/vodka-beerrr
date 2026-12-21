@@ -70,6 +70,19 @@ pub(crate) fn boot_mode() -> bool {
     beer_boot()
 }
 
+/// Whether this boot runs the Beer path with surface guides
+/// (larp-more-better v0.8.1, GPL-3.0-or-later).
+pub(crate) fn boot_surfaces() -> bool {
+    boot_mode() && boot_knobs_pub().guides
+}
+
+/// The Beer generation of this boot, bumped on every reset that asks for one
+/// (larp-more-better v0.8.1, GPL-3.0-or-later). VODKA GAP: the Beer frame
+/// books are not ported, so it stays 0.
+pub(crate) fn boot_generation() -> u64 {
+    0
+}
+
 /// The role of `program` among the raw chain's programs, with `stock_only`
 /// programs kept stock (larp-more-better v0.8.1, GPL-3.0-or-later).
 pub fn role_in(program: u64, stock_only: &[u64]) -> Option<Role> {
