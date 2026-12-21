@@ -1988,6 +1988,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     // SAFETY: made by `create_context`, alive until the title destroys it.
     let ctx = unsafe { &*ctx.cast::<Context>() };
     let title_list = read::<usize>(desc, 0x10) as This;
+    // VODKA GAP (Beer RR, larp-more-better v0.8.1): when this dispatch records
+    // on a deferred thin front, LMB stores the call in an RR_EVALUATE tail
+    // (`crate::list::defer_rr_evaluate`, ported) so it runs after the preceding
+    // producer lists are submitted. That replay needs an owned context (LMB
+    // takes an Arc; Vodka's is Box-owned by the title, `destroy_context`), the
+    // copied description, and `dlssfg::TitleFrameInputs` capture/replay, which
+    // Vodka has not ported. Until then the evaluate stays inline on `title_list`.
     // `FfxApiResource`: the resource first, 0x30 bytes each.
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
     let (color, depth, vectors, exposure, out) =
