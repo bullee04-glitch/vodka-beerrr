@@ -127,6 +127,9 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// The Beer RR raw variant of a raw program ([`Shader::rr_raw_program`]).
+    /// Made with the lowering hooks (Phase 1b, next step).
+    rr_raw: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -237,6 +240,7 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
                 },
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
+                rr_raw: OnceLock::new(),
             });
             entry.insert(Arc::clone(&shader));
             shader
@@ -746,6 +750,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         compile_started: Default::default(),
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
+        rr_raw: OnceLock::new(),
     }))
 }
 
@@ -1752,7 +1757,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock, rr_raw: OnceLock::new() }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {

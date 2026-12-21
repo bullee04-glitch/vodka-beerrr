@@ -293,7 +293,7 @@ static const int2 neighbors[24] = {
 };
 "#;
 
-#[cfg(any())] // VODKA GAP: the LMB test infrastructure is not ported yet.
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -108,6 +108,8 @@ mod partial_wave_tests;
 mod buffer_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{classifier_uint, code_key, rules_for};
+// Beer RR raw sites (larp-more-better v0.8.1, GPL-3.0-or-later).
+pub use by_hash::{RR_RAW, RrRaw, rr_raw};
 pub mod sites;
 mod container;
 mod counted;

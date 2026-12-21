@@ -266,7 +266,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
-#[cfg(any())] // VODKA GAP: the LMB test infrastructure is not ported yet.
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::rrraw::energy::{
