@@ -6951,6 +6951,9 @@ struct Deferred {
     /// for (`crate::list`'s cut at such a write): its submission signals
     /// the host queue's fence right behind it ([`Host::submit`]).
     ends_at_write: bool,
+    /// Work to do once this list's submission has run, with its QueueFence
+    /// ([`HostList::after_signal`]).
+    after_signal: Vec<Box<dyn FnOnce(QueueFence) + Send>>,
 }
 
 /// Batched handle for deferring multiple buffer refreshes / owned holds under one
@@ -7055,6 +7058,7 @@ impl Deferred {
             #[cfg(feature = "diagnostics")]
             fed_reads,
             ends_at_write,
+            after_signal,
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
@@ -7083,6 +7087,7 @@ impl Deferred {
         #[cfg(feature = "diagnostics")]
         fed_reads.reuse();
         *ends_at_write = false;
+        after_signal.clear();
     }
 }
 
@@ -7530,6 +7535,51 @@ struct Sent {
     layers: Vec<crate::cardzones::Layer>,
     /// How its lists were sent (`crate::cardzones::sent_at`).
     sent_at: crate::cardzones::Sending,
+    /// What to do once the flight has run, with the fence it was signalled
+    /// at: value of the signal behind its lists, callback (ported for Beer
+    /// RR from larp-more-better v0.8.1, GPL-3.0-or-later).
+    after: Vec<(u64, Box<dyn FnOnce(QueueFence) + Send>)>,
+}
+
+/// A successful signal behind a set of host lists on their actual execution
+/// queue (ported for Beer RR from larp-more-better v0.8.1,
+/// GPL-3.0-or-later).
+#[derive(Clone, Copy)]
+pub(crate) struct QueueFence {
+    pub(crate) queue: usize,
+    pub(crate) value: u64,
+}
+
+// Used by the Beer RR raw chain (`crate::rrraw`) once its passes are ported.
+#[allow(dead_code)]
+impl QueueFence {
+    pub(crate) fn reached(self, completed: impl FnOnce(usize) -> u64) -> bool {
+        let done = completed(self.queue);
+        // D3D12 reports UINT64_MAX on device removal.
+        done != u64::MAX && done >= self.value
+    }
+
+    pub(crate) fn is_complete(self) -> bool {
+        host().is_some_and(|host| {
+            // SAFETY: a plain query of the queue's live fence.
+            self.reached(|queue| unsafe { host.fences[queue].GetCompletedValue() })
+        })
+    }
+}
+
+#[cfg(test)]
+mod queue_fence_tests {
+    use super::QueueFence;
+
+    #[test]
+    fn reached_below_at_or_past_and_on_removal() {
+        let fence = QueueFence { queue: 0, value: 5 };
+        assert!(!fence.reached(|_| 4));
+        assert!(fence.reached(|_| 5));
+        assert!(fence.reached(|_| 6));
+        // D3D12 reports UINT64_MAX on device removal: never reached.
+        assert!(!fence.reached(|_| u64::MAX));
+    }
 }
 
 /// A submission on the card that has not been waited for ([`late`]): its
@@ -7996,6 +8046,10 @@ enum Late {
     /// A fence signalled behind the flights before it, with a reference of
     /// its own: the title may release its last one before they land (#3033).
     Signal(crate::fence::FenceRef, u64),
+    /// Work of a list ([`HostList::after_signal`]) done once the flights
+    /// before it have run: the queue, the fence value signalled behind
+    /// them, and the callback.
+    After(usize, u64, Box<dyn FnOnce(QueueFence) + Send>),
 }
 
 struct Line {
@@ -9185,7 +9239,7 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
                 None
             }
             Late::Write(at, what, n, mark) => Some((flight.map(|(q, f)| (q, f, *mark)), at, what, n)),
-            Late::Signal(..) => None,
+            Late::Signal(..) | Late::After(..) => None,
         }));
         for (by, at, what, n) in writes {
             if *at >= address + bytes || address >= *at + *n {
@@ -12818,6 +12872,8 @@ impl Host {
                 }
                 Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
                 Late::Signal(fence, value) => crate::fence::set(fence.as_this(), value),
+                // The flights before it have run: the signal is behind them.
+                Late::After(queue, value, work) => work(QueueFence { queue, value }),
             }
         }
         if last > 0 {
@@ -13500,6 +13556,8 @@ impl Host {
                 sent_at: sent.sent_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
+            let queue = sent.queue;
+            items.extend(sent.after.into_iter().map(move |(value, work)| Late::After(queue, value, work)));
             *flying >= LATE_MOST
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -13611,6 +13669,8 @@ impl Host {
                 sent_at: sent.sent_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
+            let queue = sent.queue;
+            items.extend(sent.after.into_iter().map(move |(value, work)| Late::After(queue, value, work)));
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
@@ -14276,6 +14336,7 @@ impl Host {
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs = Vec::new();
             let mut writes = Vec::new();
+            let mut after = Vec::new();
             let mut group = 0;
             for list in runs {
                 if list.has_dirty(DIRTY_CARD_CLOSED) {
@@ -14294,7 +14355,7 @@ impl Host {
                         }
                     }
                 }
-                let deferred = list.deferred();
+                let mut deferred = list.deferred();
                 backs.extend(deferred.backs.iter().filter_map(|&(_, at, [row, rows, pitch])| {
                     if row == 0 || rows == 0 {
                         return None;
@@ -14302,9 +14363,11 @@ impl Host {
                     let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
                     Some((at, at.saturating_add(span)))
                 }));
-                // Each write counts from the signal behind its list's group.
+                // Each write and after-signal callback counts from the signal
+                // behind its list's group.
                 let mark = marks.get(group).copied().unwrap_or(fence);
                 writes.extend(deferred.writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)));
+                after.extend(std::mem::take(&mut deferred.after_signal).into_iter().map(|work| (mark, work)));
                 group += usize::from(deferred.ends_at_write);
             }
             let prep_us = (prepared - started).saturating_sub(settled).as_micros() as u64;
@@ -14325,6 +14388,7 @@ impl Host {
                 touch,
                 layers: crate::cardzones::layers_sent(runs.len(), queue),
                 sent_at: crate::cardzones::sent_at(),
+                after,
             };
             sendprep::sent(&sent, runs.len());
             working(was_working);
@@ -15320,6 +15384,15 @@ impl HostList {
     #[inline(always)]
     pub(crate) fn has_gpu_work(&self) -> bool {
         self.gpu_work.load(Ordering::Relaxed) != GPU_EMPTY
+    }
+
+    /// Work to do once this list's submission has run, given the fence it was
+    /// signalled at (ported for Beer RR from larp-more-better v0.8.1,
+    /// GPL-3.0-or-later). Done on the thread that lands the submission.
+    #[allow(dead_code)]
+    pub(crate) fn after_signal(&self, work: impl FnOnce(QueueFence) + Send + 'static) {
+        let mut deferred = self.deferred();
+        deferred.after_signal.push(Box::new(work));
     }
 
     /// Keep native recordings for diagnostic command traces and for lists
