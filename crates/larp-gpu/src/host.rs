@@ -15335,6 +15335,13 @@ impl HostList {
         self.note_gpu_commands(|| true);
     }
 
+    /// Marks that a GPU work command (dispatch, copy, barrier) was recorded on
+    /// this list (for the Beer RR raw chain, from larp-more-better v0.8.1,
+    /// GPL-3.0-or-later).
+    pub(crate) fn mark_work(&self) {
+        self.note_gpu_commands(|| false);
+    }
+
     pub(crate) fn invalidate_twin_contents(&self) {
         if self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED {
             self.gpu_work.store(GPU_COMMANDS, Ordering::Relaxed);
