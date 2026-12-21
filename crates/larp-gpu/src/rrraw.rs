@@ -6,9 +6,50 @@
 //! consumed by any pass. Phase 1 re-hosts the raw pipeline (shader emit,
 //! pipeline siblings, draw tokens, DLSS guides) on Vodka's packed-RR model.
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use crate::resource::HostTexture;
+
+/// Why a raw sibling could not be made (larp-more-better v0.8.1,
+/// GPL-3.0-or-later).
+pub(crate) const SIBLING_ABSENT: &str = "sibling_absent";
+
+/// How many stamp readbacks one present drains.
+const STAMP_POLLS: usize = 16;
+
+/// Says why the raw chain is blocked, a few times only.
+fn blocked(why: &'static str) {
+    static BLOCKS: AtomicU64 = AtomicU64::new(0);
+    let n = BLOCKS.fetch_add(1, Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::warn!("LARP_RR_RAW_BLOCKED n={n} why=\"{why}\"");
+    }
+}
+
+fn drain_stamps(
+    mut poll: impl FnMut() -> Result<Option<(u64, hit::Stamp)>, (u64, &'static str)>,
+    mut report: impl FnMut(u64, bool, Option<&'static str>),
+) {
+    for _ in 0..STAMP_POLLS {
+        match poll() {
+            Ok(None) => return,
+            Ok(Some((serial, stamp))) => report(serial, stamp == hit::Stamp::Matched, None),
+            Err((serial, why)) => report(serial, false, Some(why)),
+        }
+    }
+}
+
+/// Drains the stamp readbacks and the boot reports (larp-more-better v0.8.1,
+/// GPL-3.0-or-later).
+pub(crate) fn poll_stamps() {
+    state::poll_boot_reports();
+    drain_stamps(hit::poll_stamp, |serial, matched, lost| {
+        if let Some(why) = lost {
+            blocked(why);
+        }
+        state::stamped(serial, matched);
+    });
+}
 
 pub(crate) mod distance;
 pub(crate) mod energy;

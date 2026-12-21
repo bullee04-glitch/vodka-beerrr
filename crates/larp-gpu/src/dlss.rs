@@ -1093,6 +1093,19 @@ pub fn rr_active() -> bool {
     crate::rr::ready()
 }
 
+/// Whether Ray Reconstruction is denoising the frames right now
+/// (from larp-more-better v0.8.1, GPL-3.0-or-later).
+pub fn rr_denoising() -> bool {
+    rr_active()
+}
+
+/// Whether a Ray Reconstruction call has failed at any point in this boot
+/// (from larp-more-better v0.8.1, GPL-3.0-or-later). VODKA GAP: Vodka keeps
+/// no broken flag; the packed RR's own state decides.
+pub(crate) fn rr_broken() -> bool {
+    false
+}
+
 /// Wait for the actual dispatch size when an upscaler is running.
 pub(crate) fn output_size() -> Option<(u32, u32)> {
     if on() {
