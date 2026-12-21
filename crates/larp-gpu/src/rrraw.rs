@@ -13,9 +13,10 @@ pub fn requested() -> bool {
     state::requested()
 }
 
-/// Whether raw programs/passes are to be made. Always false in Phase 0
-/// unless asked and not yet decided — kept identical in shape to LMB so
-/// Phase 1 call sites can adopt it unchanged.
+/// Whether raw programs and passes are to be made. Phase 0 has no arming
+/// decision and no consumer: with `LARP_RR_RAW=1`/`arm` set this returns true
+/// (LMB's pre-arming value) and otherwise false, with no behavioral effect
+/// either way until Phase 1 adds call sites.
 pub fn preparing() -> bool {
     state::preparing()
 }

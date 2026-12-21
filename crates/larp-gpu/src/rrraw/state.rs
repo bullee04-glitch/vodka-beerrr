@@ -108,16 +108,34 @@ pub fn parse_mode(value: Option<&str>) -> Mode {
     }
 }
 
-/// The title mode for this boot (`LARP_RR_RAW_TITLE`). Adaptation of LMB's
-/// `rrtitle::title_mode`: explicit `beer`/`full`/`hooks` win; the default is
-/// `Beer` when raw is asked for (`LARP_RR_RAW=1`/`arm`), else `Hooks`.
+/// The title mode for this boot (`LARP_RR_RAW_TITLE`). Mirrors LMB's
+/// `rrtitle::parse_title_mode` followed by `asked_mode`: explicit
+/// `beer`/`full`/`hooks` win; `off`/`0`/empty/unrecognized leave the title
+/// off, which becomes `Beer` when raw is asked for (`LARP_RR_RAW=1`/`arm`)
+/// and `Hooks` otherwise.
 pub fn title_mode() -> TitleMode {
-    match std::env::var("LARP_RR_RAW_TITLE").ok().as_deref().map(str::trim) {
-        Some(text) if text.eq_ignore_ascii_case("beer") => TitleMode::Beer,
-        Some(text) if text.eq_ignore_ascii_case("full") => TitleMode::Full,
-        Some(text) if text.eq_ignore_ascii_case("hooks") => TitleMode::Hooks,
-        _ if requested() => TitleMode::Beer,
-        _ => TitleMode::Hooks,
+    static MODE: OnceLock<TitleMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        parse_title_env(std::env::var("LARP_RR_RAW_TITLE").ok().as_deref()).unwrap_or_else(|| {
+            if requested() {
+                TitleMode::Beer
+            } else {
+                TitleMode::Hooks
+            }
+        })
+    })
+}
+
+fn parse_title_env(value: Option<&str>) -> Option<TitleMode> {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "0" | "off") => None,
+        Some("beer") => Some(TitleMode::Beer),
+        Some("hooks") => Some(TitleMode::Hooks),
+        Some("full") => Some(TitleMode::Full),
+        Some(other) => {
+            tracing::warn!("LARP_RR_RAW_TITLE={other}: expected beer, hooks or full; leaving off");
+            None
+        }
     }
 }
 
@@ -225,15 +243,39 @@ impl Knobs {
     }
 }
 
-/// One reflection frame's raw token. Phase 0 carries only the frame counter;
-/// the full token ring lands with the Phase 1 pipeline integration.
+/// The stock-or-raw decision for one title frame, keyed by the title's reflection frame counter.
+/// Verbatim from LMB's `rrraw::state::Token`; the token ring that issues it lands in Phase 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Token {
-    pub frame: u32,
+    pub title_frame: u32,
+    pub serial: u16,
+    pub raw: bool,
+    pub issued: bool,
+    pub knobs: Knobs,
 }
 
 impl Token {
-    pub const STOCK: Self = Self { frame: 0 };
+    pub const STOCK: Self = Self { title_frame: 0, serial: 0, raw: false, issued: false, knobs: Knobs { keep: 0, guides: false, specmv: false } };
+
+    pub fn pack(self) -> u64 {
+        u64::from(self.title_frame)
+            | u64::from(self.serial) << 32
+            | u64::from(self.knobs.keep & KEEP_BITS) << 48
+            | u64::from(self.knobs.guides) << 60
+            | u64::from(self.knobs.specmv) << 61
+            | u64::from(self.raw) << 62
+            | u64::from(self.issued) << 63
+    }
+
+    pub fn unpack(word: u64) -> Self {
+        Self {
+            title_frame: word as u32,
+            serial: (word >> 32) as u16,
+            raw: word >> 62 & 1 == 1,
+            issued: word >> 63 == 1,
+            knobs: Knobs { keep: (word >> 48) as u16 & KEEP_BITS, guides: word >> 60 & 1 == 1, specmv: word >> 61 & 1 == 1 },
+        }
+    }
 }
 
 static ARMED: AtomicBool = AtomicBool::new(false);
@@ -421,5 +463,46 @@ mod tests {
         assert_eq!(parse_fault("energy"), Some(Fault::Energy));
         assert_eq!(parse_fault("sibling:abcd"), Some(Fault::Sibling { prefix: 0xabcd, digits: 4 }));
         assert_eq!(parse_fault("bogus"), None);
+    }
+
+    #[test]
+    fn title_env_parsing() {
+        assert_eq!(parse_title_env(None), None);
+        assert_eq!(parse_title_env(Some("")), None);
+        assert_eq!(parse_title_env(Some("0")), None);
+        assert_eq!(parse_title_env(Some("OFF")), None);
+        assert_eq!(parse_title_env(Some(" beer ")), Some(TitleMode::Beer));
+        assert_eq!(parse_title_env(Some("FULL")), Some(TitleMode::Full));
+        assert_eq!(parse_title_env(Some("hooks")), Some(TitleMode::Hooks));
+    }
+
+    #[test]
+    fn token_pack_roundtrip() {
+        let token = Token {
+            title_frame: 0x1234_5678,
+            serial: 0x9abc,
+            raw: true,
+            issued: true,
+            knobs: Knobs { keep: 0x444, guides: true, specmv: false },
+        };
+        assert_eq!(Token::unpack(token.pack()), token);
+        assert_eq!(Token::STOCK.pack(), 0);
+        assert_eq!(Token::unpack(0), Token::STOCK);
+        assert_eq!((token.pack() >> 60) & 1, 1);
+        assert_eq!((token.pack() >> 61) & 1, 0);
+    }
+
+    #[test]
+    fn arm_line_matches_lmb_format() {
+        let ok = ArmReport { sites: ArmReport::ALL_SITES, hooks: ArmReport::ALL_HOOKS, title: TitleMode::Hooks, reason: "ok" };
+        assert_eq!(
+            arm_line(true, ok, 0, 4, "ok"),
+            "LARP_RR_RAW_ARM ok=1 sites=1111111 hooks=11 title=hooks siblings=0/5 host_pso=4/4 reason=ok"
+        );
+        let refused = ArmReport { sites: 0b101_1111, hooks: 0, title: TitleMode::Beer, reason: "site_6_bytes_differ" };
+        assert_eq!(
+            arm_line(false, refused, 0, 0, "site_6_bytes_differ"),
+            "LARP_RR_RAW_ARM ok=0 sites=1011111 hooks=00 title=beer siblings=0/5 host_pso=0/4 reason=site_6_bytes_differ"
+        );
     }
 }
