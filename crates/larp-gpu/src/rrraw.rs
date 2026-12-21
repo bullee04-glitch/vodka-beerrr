@@ -9,7 +9,13 @@
 pub(crate) mod distance;
 pub(crate) mod energy;
 pub(crate) mod hit;
+pub(crate) mod indirect;
+pub(crate) mod layers;
 pub mod state;
+// `guides/` (mod, surfaces, glass, water, specular_motion) is copied but not
+// declared yet: it needs the `rrhit` port (`GpuCamera`), residency priorities,
+// and the barrier helpers (`record_textures7`, `flush`, `LAYOUT_KEEP`,
+// `Buffer::whole`). Gaps listed in the performance log; declared once ported.
 
 pub use state::{ArmReport, TitleMode};
 

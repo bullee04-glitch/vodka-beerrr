@@ -15613,6 +15613,53 @@ impl HostList {
         })
     }
 
+    /// As [`HostList::layout_of_now`], starting from `prefix` when the copy
+    /// has no layout of its own yet (the Beer RR guides; from
+    /// larp-more-better v0.8.1, GPL-3.0-or-later).
+    pub(crate) fn layout_from(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        subresource: u32,
+        prefix: Option<u32>,
+    ) -> Option<u32> {
+        let initial = prefix.or_else(|| copy.layout_of(subresource))?;
+        if !self.has_dirty(DIRTY_ENTRIES) {
+            return Some(initial);
+        }
+        let shape = copy.shape();
+        self.record.session().entries(|entries| {
+            let relevant = entries.iter().filter_map(|(held, sub, stated)| {
+                std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))
+            });
+            crate::barriers::resolve_subresource_layout(shape, initial, relevant, subresource)
+        })
+    }
+
+    /// A concrete subresource-0 layout from this recording (Beer RR guides,
+    /// from larp-more-better v0.8.1, GPL-3.0-or-later). A pooled copy needs
+    /// a local transition.
+    pub(crate) fn ordered_layout0(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        prefix: Option<u32>,
+    ) -> Option<u32> {
+        use crate::barriers::LAYOUT_KEEP;
+        let initial = if copy.pooled() { LAYOUT_KEEP } else { prefix.unwrap_or(LAYOUT_KEEP) };
+        self.layout_from(copy, 0, Some(initial)).filter(|&layout| layout != LAYOUT_KEEP)
+    }
+
+    /// As [`HostList::layout_of_now`] for unpooled DLSS-RR guide targets
+    /// (Beer RR, from larp-more-better v0.8.1, GPL-3.0-or-later).
+    /// VODKA GAP: the recorded-layout fallback across open lists is not
+    /// ported; this is the plain per-list layout.
+    pub(crate) fn guide_layout_of_now(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        subresource: u32,
+    ) -> Option<u32> {
+        self.layout_of_now(copy, subresource)
+    }
+
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
     /// is about to be used in this list in a way that needs legacy state
     /// `wanted`: moved there from the state the list has it in, its resting

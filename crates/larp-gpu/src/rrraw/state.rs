@@ -20,6 +20,23 @@ pub const CULL: u64 = 0x03e3_e267_83a5_799b;
 pub const MATERIAL: u64 = 0xf0c9_1b4d_2578_f5bf;
 pub const PROGRAMS: [u64; 5] = [OPAQUE, WATER, WATER_SSR, CULL, MATERIAL];
 
+// More programs the raw chain knows by hash (larp-more-better v0.8.1,
+// GPL-3.0-or-later).
+pub const RESOLVE: u64 = 0x4031_c6c0_5fa7_ec48;
+pub const WATER_RESOLVE: u64 = 0x441c_0b39_40dd_fa2d;
+pub const ALPHA_RESOLVE: u64 = 0x1069_ceb5_74bc_92ca;
+pub const SSR_VARIANT: u64 = 0x7168_dd78_1ca7_efb9;
+pub const COMPUTE_TRACE: u64 = 0x6338_1c32_50b2_87fa;
+pub const SPATIAL_FILTER: u64 = 0xff6f_df23_ce0b_9048;
+pub const STOCK_ONLY: [u64; 6] = [
+    0x7188_3e40_620a_567a,
+    0x6547_aeee_f562_cc81,
+    0xac0a_990d_1e41_00f9,
+    0x3499_2f2b_65a7_89a5,
+    0x6fad_2980_c277_4c90,
+    0xdce0_85c0_7b94_14b6,
+];
+
 /// The bit of one of the five programs in the row masks: its place in `PROGRAMS`, zero for any other program.
 pub const fn program_bit(program: u64) -> u8 {
     let mut index = 0;
@@ -30,6 +47,56 @@ pub const fn program_bit(program: u64) -> u8 {
         index += 1;
     }
     0
+}
+
+/// What a compute program means to the raw chain when it dispatches
+/// (larp-more-better v0.8.1, GPL-3.0-or-later).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Prepass,
+    Cull,
+    Resolve,
+    Water,
+    Alpha,
+    StockOnly,
+    SsrVariant,
+    ComputeTrace,
+    ComputeForm,
+    Sibling,
+}
+
+/// Whether this boot runs the Beer path (raw on every frame, never asking).
+pub(crate) fn boot_mode() -> bool {
+    beer_boot()
+}
+
+/// The role of `program` among the raw chain's programs, with `stock_only`
+/// programs kept stock (larp-more-better v0.8.1, GPL-3.0-or-later).
+pub fn role_in(program: u64, stock_only: &[u64]) -> Option<Role> {
+    if stock_only.contains(&program) {
+        return Some(Role::StockOnly);
+    }
+    match program {
+        OPAQUE => Some(Role::Prepass),
+        CULL => Some(Role::Cull),
+        RESOLVE => Some(Role::Resolve),
+        WATER_RESOLVE => Some(Role::Water),
+        ALPHA_RESOLVE => Some(Role::Alpha),
+        SSR_VARIANT => Some(Role::SsrVariant),
+        COMPUTE_TRACE => Some(Role::ComputeTrace),
+        SPATIAL_FILTER => Some(Role::ComputeForm),
+        other if PROGRAMS.contains(&other) => Some(Role::Sibling),
+        _ => None,
+    }
+}
+
+/// What the program with this hash means to the raw chain; none on an
+/// unarmed boot and for every other program.
+pub fn role_of(program: u64) -> Option<Role> {
+    if !armed() {
+        return None;
+    }
+    role_in(program, &STOCK_ONLY)
 }
 
 /// How the title drives the raw state on this boot: `Hooks` asks `issue_token` once per frame and obeys it, `Full` asks and

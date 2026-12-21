@@ -1219,6 +1219,17 @@ mod tests {
                 "allocators.rs",
                 "let after = retirement_limit(asked.as_deref(), crate::host::on_wine());",
             ),
+            // Beer RR: vkd3d-proton predicates dispatches but can execute a
+            // predicated copy (from larp-more-better v0.8.1).
+            (
+                "rrraw/indirect.rs",
+                "fn role_supported(role: Option<state::Role>, on_wine: bool) -> bool {",
+            ),
+            ("rrraw/indirect.rs", "Some(Prepass | Cull) => !on_wine,"),
+            (
+                "rrraw/indirect.rs",
+                "state::boot_mode() && role_supported(state::role_of(program), crate::host::on_wine())",
+            ),
             (
                 "descriptor/host.rs",
                 "larp_shader::emit::set_view_heap_limit(views - 1);",

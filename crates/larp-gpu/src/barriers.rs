@@ -129,6 +129,9 @@ const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
+/// A layout that is left as it is (Beer RR guides, from larp-more-better
+/// v0.8.1, GPL-3.0-or-later).
+pub(crate) const LAYOUT_KEEP: u32 = u32::MAX - 1;
 pub(crate) const LAYOUT_COMMON: u32 = 0;
 const LAYOUT_GENERIC_READ: u32 = 1;
 const LAYOUT_RENDER_TARGET: u32 = 2;
@@ -218,12 +221,25 @@ const _: () = assert!(size_of::<Texture>() == size_of::<TextureRecord>());
 /// D3D12 Enhanced Barriers requires for buffer barriers).
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Buffer {
+pub(crate) struct Buffer {
     sync: [u32; 2],
     access: [u32; 2],
     resource: *mut core::ffi::c_void,
     offset: u64,
     size: u64,
+}
+
+impl Buffer {
+    /// A whole-resource buffer barrier (from larp-more-better v0.8.1,
+    /// GPL-3.0-or-later).
+    pub(crate) fn whole(
+        sync: [u32; 2],
+        access: [u32; 2],
+        resource: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    ) -> Self {
+        use windows::core::Interface;
+        Self { sync, access, resource: resource.as_raw(), offset: 0, size: u64::MAX }
+    }
 }
 
 /// A texture barrier on a host texture (`D3D12_TEXTURE_BARRIER`'s layout):
@@ -1487,7 +1503,13 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
     record_buffers(list, &[barrier]);
 }
 
-fn record_buffers(list: &HostList, barriers: &[Buffer]) {
+/// Flushes buffered title barriers (Beer RR guides, from larp-more-better
+/// v0.8.1, GPL-3.0-or-later; Vodka's own pending-barrier flush).
+pub(crate) fn flush(list: &HostList) {
+    list.flush_pending_barriers();
+}
+
+pub(crate) fn record_buffers(list: &HostList, barriers: &[Buffer]) {
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
         NumBarriers: barriers.len() as u32,
