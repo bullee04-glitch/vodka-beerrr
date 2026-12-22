@@ -765,8 +765,10 @@ fn make_views(
         table.srv(i, Some(input.texture), view_format(input));
     }
     table.srv(4, hit, own(hit, DXGI_FORMAT_R32_FLOAT));
-    table.srv(5, color, own(color, FORMAT));
-    for (i, mask) in (6..).zip(masks) {
+    // A typeless InColor needs its typed format for a valid view.
+    // SAFETY: live resource, if any.
+    let color_format = color.and_then(|t| sanitize_color_format(unsafe { t.GetDesc() }.Format));
+    table.srv(5, color, color_format.unwrap_or_else(|| own(color, FORMAT)));    for (i, mask) in (6..).zip(masks) {
         let (resource, format) = mask.as_ref().map_or((None, REACTIVE_FORMAT), |(r, f)| (Some(r), *f));
         table.srv(i, resource, format);
     }
@@ -983,7 +985,7 @@ pub(super) fn record_mask(
     for (texture, _) in masks.iter().flatten() {
         list.keep(texture);
     }
-    let has = Has { reactive: true, masks: masks.each_ref().map(Option::is_some), mask_only: true, ..Has::default() };
+    let has = Has { reactive: mask.is_some(), masks: masks.each_ref().map(Option::is_some), mask_only: true, ..Has::default() };
     let mut writes: SmallVec<[&ID3D12Resource; 2]> = SmallVec::new();
     writes.extend(mask);
     if let Some(color) = &color_target {

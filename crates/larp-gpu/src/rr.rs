@@ -722,9 +722,10 @@ pub(crate) fn decode_raw(
     })
 }
 
-/// The combined title bias mask (reactive, transparency, firefly) for a raw
-/// RR evaluate: the conversion pass runs its mask part only. None when it
-/// cannot be made; the raw path then binds the title's mask as before.
+/// The combined title bias mask (reactive, transparency, firefly) and the
+/// sanitized InColor for a raw RR evaluate: the conversion pass runs its mask
+/// part only. Each is None when it cannot be made; the raw path then binds the
+/// title's own values as before.
 pub(crate) fn record_mask_only(
     list: &HostList,
     render: [u32; 2],
