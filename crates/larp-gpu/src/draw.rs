@@ -7379,6 +7379,7 @@ impl State {
         use crate::host::Reuse;
         let State {
             pipeline: title_pipeline,
+            raw_binding: _,
             heaps,
             graphics,
             compute,
@@ -10489,7 +10490,7 @@ impl State {
     }
 
     // Beer RR binding and dispatch, adapted from larp-more-better v0.8.1 (GPL-3.0-or-later).
-    fn raw_view(&self, compute: bool, slot: usize, dwords: u64) -> Option<crate::descriptor::View> {
+    fn beer_raw_view(&self, compute: bool, slot: usize, dwords: u64) -> Option<crate::descriptor::View> {
         let heap = match self.heaps[0] {
             0 => return None,
             h => crate::descriptor::heap(h as This),
@@ -10512,7 +10513,7 @@ impl State {
         let boot = program.filter(|program| state::role_of(*program).is_some()).and_then(|_| state::boot_frame());
         let token = match program.filter(|program| state::program_bit(*program) != 0) {
             Some(program) => boot.map_or_else(
-                || crate::rrraw::bind_token(program, &|slot, dwords| self.raw_view(true, slot, dwords)),
+                || crate::rrraw::bind_token(program, &|slot, dwords| self.beer_raw_view(true, slot, dwords)),
                 |frame| frame.token,
             ),
             None => Token::STOCK,
@@ -10539,7 +10540,7 @@ impl State {
         if crate::rrraw::state::program_bit(program) != 0 {
             p.raw_executed(list, program, token, boot, self.host_pipeline);
         }
-        if crate::rrraw::dispatched(list, program, &|slot, dwords| self.raw_view(true, slot, dwords), boot) {
+        if crate::rrraw::dispatched(list, program, &|slot, dwords| self.beer_raw_view(true, slot, dwords), boot) {
             self.after_foreign(list);
         }
     }
@@ -10547,7 +10548,7 @@ impl State {
     fn raw_trace_drawn(&self, list: &HostList, p: &HostPipeline) {
         if crate::rrraw::trace_stages(p.raw_programs()) {
             crate::rrraw::trace_drawn(list, self.viewports.first().map(|v| [v.TopLeftX, v.TopLeftY, v.Width, v.Height]), &|slot, dwords| {
-                self.raw_view(false, slot, dwords)
+                self.beer_raw_view(false, slot, dwords)
             });
         }
     }

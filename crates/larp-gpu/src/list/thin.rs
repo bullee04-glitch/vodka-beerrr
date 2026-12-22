@@ -597,7 +597,8 @@ impl Front {
         let dispatch = op == Plain::DISPATCH as u64
             || op == Plain::DISPATCH_X as u64
             || op == Plain::EXECUTE_INDIRECT as u64;
-        if dispatch && self.captures_surfaces {
+        let captures = dispatch && self.captures_surfaces;
+        if captures {
             // Publish producer membership before the chunk can become runnable.
             self.recording.as_ref().unwrap().surface_producer.store(true, Release);
         }
@@ -3772,13 +3773,14 @@ fn submitted_prefix(lists: &[This], graphics: bool, send: Option<impl FnOnce(&[T
         }
         published = index + 1;
     }
+    let out = batch.finish(send, true);
+    // Surface lists in batches without an evaluate can feed a later
+    // submission; after the drain every recording is finished.
     if graphics {
         for producer in batch.slots[published..].iter().flatten() {
-            producer.wait(true);
             publish_surfaces(producer, sequence);
         }
     }
-    let out = batch.finish(send, true);
     (out, Placing(batch))
 }
 
@@ -9136,13 +9138,12 @@ mod elision_tests {
                 let arg = match op {
                     UPLOAD => Box::into_raw(Box::new(Upload {
                         block: vec![0; 16], place: 0, size: 16, _lifetime: None,
-                    })) as u64
-                } else if op == COPY_TEXTURE_SNAPSHOT {
-                    Box::into_raw(Box::new(HairCopySnapshot(vec![0; 16].into_boxed_slice()))) as u64
-                } else if op == RR_EVALUATE {
-                    Box::into_raw(Box::new(Box::new(|_: This| {}) as RrEvaluate)) as u64
-                } else {
-                    0
+                    })) as u64,
+                    COPY_TEXTURE_SNAPSHOT => {
+                        Box::into_raw(Box::new(HairCopySnapshot(vec![0; 16].into_boxed_slice()))) as u64
+                    }
+                    RR_EVALUATE => Box::into_raw(Box::new(Box::new(|_: This| {}) as RrEvaluate)) as u64,
+                    _ => 0,
                 };
                 if blob {
                     f.put_with(op, &[arg], &[]);

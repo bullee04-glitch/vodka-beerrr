@@ -621,6 +621,7 @@ fn owned(shader: &Shader, t: &Translated, mut host: HostShader) -> Arc<Shader> {
         hash: shader.hash.clone(),
         cull: shader.cull,
         container: shader.container.clone(),
+        rr_raw: OnceLock::new(),
         builder_spilled: OnceLock::new(),
         compile_started: Default::default(),
         translated: OnceLock::from(Some(selected)),
@@ -771,9 +772,9 @@ mod tests {
         assert_eq!(
             legacy_pass().to_hex().as_str(),
             if include_str!("../pipeline.rs").contains("\r\n") {
-                "132debd2d2b73f6eed995268295d82ad271b02f9d297ac87bd41eb5322460754"
+                "75e4d64fb2c5498eb37e49319de3b3c11226b21868809c268e746a439eebfa18"
             } else {
-                "2ebcfeb20d3a289478bd2821699bcedeba3cfb8d6bbb940eb7219c3ad381c42b"
+                "2a14b330ff1fc07faa773e0890d0de85a90aee25e88cfaa2fe5eec89e8e2ed0e"
             }
         );
     }

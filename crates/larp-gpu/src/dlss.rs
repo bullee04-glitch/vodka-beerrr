@@ -2497,6 +2497,9 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
         // Only the conversion reads the transparency texture. SR retains
         // the original reactive input even if RR creation or evaluation fails.
         drop(restore_glass);
+        // Beer RR: the raw hit/surface chain is re-ported after the 0.9 merge.
+        let raw_failed = false;
+        let raw_matrices: Option<[[[f32; 4]; 4]; 2]> = None;
         if let Some(guides) = guides {
             let request = FeatureRequest { packed: Some(guides.packed), ..request };
             let (feature, made) = if raw_failed {

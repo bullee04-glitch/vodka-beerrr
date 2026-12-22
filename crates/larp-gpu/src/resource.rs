@@ -2296,12 +2296,12 @@ impl HostTexture {
 
     #[cfg(test)]
     pub(crate) fn new_for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> Self {
-        Self::new(texture, layout)
+        Self::new(texture, layout, true, None)
     }
 
     #[cfg(test)]
     pub(crate) fn new_pooled_for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> Self {
-        let mut copy = Self::new(texture, layout);
+        let mut copy = Self::new(texture, layout, true, None);
         copy.pooled = true;
         copy
     }

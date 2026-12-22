@@ -213,7 +213,7 @@ fn rr_raw_sibling(
             Ok(pso)
         }
         Err(error) => {
-            tracing::warn!(%hash, keep, %error, "rr raw variant: refused, the stock program stays bound");
+            ::tracing::warn!(%hash, keep, %error, "rr raw variant: refused, the stock program stays bound");
             Err(Refusal::PsoRefused)
         }
     }
