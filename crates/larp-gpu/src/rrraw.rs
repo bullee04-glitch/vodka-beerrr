@@ -1388,6 +1388,16 @@ fn hit_chain(
     } else {
         Some(surfaces::FrameKey::Legacy(frame))
     };
+    static FIRST_KEYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if FIRST_KEYS.fetch_add(1, Relaxed) < 5 {
+        tracing::info!(
+            ?key,
+            boot = state::boot_mode(),
+            guides = token.knobs.guides,
+            raw = token.raw,
+            "LARP_RR_RAW_HIT first chain keys"
+        );
+    }
     record_surface_chain(list, &trace, depth, diffuse_albedo, targets, jitter, token, key)
 }
 
