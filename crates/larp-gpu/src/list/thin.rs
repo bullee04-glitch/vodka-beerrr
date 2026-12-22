@@ -387,7 +387,10 @@ impl Front {
 
     fn hand_over(&mut self) {
         let Some(recording) = &self.recording else { return };
-        if self.words.is_empty() {
+        // A deferred RR tail stays in the front until release_rr_tail:
+        // handing it over would let a worker translate the evaluate before
+        // its producers are published (larp-more-better v0.8.1).
+        if self.words.is_empty() || self.deferred_rr {
             return;
         }
         // Closed fronts will not record again until `begin()`; leave them empty
@@ -457,7 +460,9 @@ impl Front {
         // Zero arguments. Hand over once, without taking a replacement buffer.
         self.words.push(CLOSE);
         self.hand_over();
-        self.clear_refs();
+        if !self.deferred_rr {
+            self.clear_refs();
+        }
     }
 }
 
