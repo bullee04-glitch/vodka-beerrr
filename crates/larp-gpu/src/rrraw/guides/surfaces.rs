@@ -770,6 +770,11 @@ pub(crate) fn take_for_eval(frame: FrameKey) -> Held {
     });
     if held.is_empty() {
         RING_MISS.fetch_add(1, Relaxed);
+        static MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if MISSES.fetch_add(1, Relaxed) < 8 {
+            let keys: Vec<FrameKey> = frames().iter().map(|(key, _)| *key).collect();
+            tracing::info!(?frame, ?keys, "LARP_RR_RAW_SURFACE_KEY miss");
+        }
     }
     held
 }

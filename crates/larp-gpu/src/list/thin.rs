@@ -2297,6 +2297,37 @@ fn submitted_prefix(lists: &[This], graphics: bool, mut send: Option<impl FnOnce
     }
     let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
     let incomplete = pending.len();
+    // Beer RR: a deferred tail runs only after the lists before it are
+    // submitted, its producer's guide captures published and the prefix
+    // layouts of the earlier lists collected (larp-more-better v0.8.1,
+    // GPL-3.0-or-later). This must precede the drain below, or the tail
+    // would translate before its producers are published.
+    {
+        let mut published = 0;
+        for (index, title_list) in rr_tails {
+            if graphics {
+                finish_rr_prefix(&slots[published..index], sequence);
+                if let Some(recording) = &slots[index]
+                    && let Some(key) = recording.surfaces
+                {
+                    let key = key.submitted(sequence);
+                    let mut layouts = surfaces::prefix_views(key);
+                    if !layouts.is_empty() {
+                        for (slot, &list) in slots[..index].iter().zip(&out) {
+                            let back = slot.as_ref().map_or(list, |recording| recording.back());
+                            overlay_rr_prefix_layouts(back, &mut layouts);
+                        }
+                    }
+                    let _ = recording.rr_prefix.set((key, Arc::new(layouts)));
+                }
+            }
+            release_rr_tail(&mut locked_front(title_list));
+            if graphics {
+                finish_rr_prefix(&slots[index..=index], sequence);
+            }
+            published = index + 1;
+        }
+    }
     if !pending.is_empty() {
         // Immediately elevate any worker already translating an in-flight
         // recording from this batch so it runs in parallel with our inline work.
@@ -2387,34 +2418,6 @@ fn submitted_prefix(lists: &[This], graphics: bool, mut send: Option<impl FnOnce
     } else {
         None
     };
-    // Beer RR: a deferred tail runs only after the lists before it are
-    // submitted, its producer's guide captures published and the prefix
-    // layouts of the earlier lists collected (larp-more-better v0.8.1,
-    // GPL-3.0-or-later).
-    let mut published = 0;
-    for (index, title_list) in rr_tails {
-        if graphics {
-            finish_rr_prefix(&slots[published..index], sequence);
-            if let Some(recording) = &slots[index]
-                && let Some(key) = recording.surfaces
-            {
-                let key = key.submitted(sequence);
-                let mut layouts = surfaces::prefix_views(key);
-                if !layouts.is_empty() {
-                    for (slot, &list) in slots[..index].iter().zip(&out) {
-                        let back = slot.as_ref().map_or(list, |recording| recording.back());
-                        overlay_rr_prefix_layouts(back, &mut layouts);
-                    }
-                }
-                let _ = recording.rr_prefix.set((key, Arc::new(layouts)));
-            }
-        }
-        release_rr_tail(&mut locked_front(title_list));
-        if graphics {
-            finish_rr_prefix(&slots[index..=index], sequence);
-        }
-        published = index + 1;
-    }
     prefix.advance(&slots, &mut out, false);
     out.truncate(prefix.written);
     let total_us = (thin_t0.elapsed().as_micros() as u64).saturating_sub(send_us);
