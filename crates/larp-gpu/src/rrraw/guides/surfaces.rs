@@ -509,6 +509,11 @@ pub(crate) fn capture_key() -> Option<FrameKey> {
     SUBMITTED.get().or_else(|| TRANSLATING.get()).or_else(render_key)
 }
 
+/// The submitted and translating keys on this thread, for diagnostics.
+pub(crate) fn capture_sources() -> (Option<FrameKey>, Option<FrameKey>) {
+    (SUBMITTED.get(), TRANSLATING.get())
+}
+
 pub(crate) type PrefixLayouts = Vec<(Arc<HostTexture>, Option<u32>)>;
 
 fn prefix_layout0(layouts: &PrefixLayouts, copy: &Arc<HostTexture>) -> Option<u32> {

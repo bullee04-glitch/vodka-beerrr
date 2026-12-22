@@ -2176,6 +2176,17 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
     let surface_key = boot_raw
         .filter(|frame| frame.token.knobs.guides)
         .and_then(|_| crate::rrraw::guides::surfaces::capture_key());
+    static KEY_SEEN: AtomicU64 = AtomicU64::new(0);
+    if boot_raw.is_some() && KEY_SEEN.fetch_add(1, Relaxed) < 8 {
+        let (submitted_key, translating_key) = crate::rrraw::guides::surfaces::capture_sources();
+        tracing::info!(
+            ?surface_key,
+            ?submitted_key,
+            ?translating_key,
+            frame_sequence = boot_raw.map(|f| f.sequence),
+            "LARP_RR_RAW_DEFER key"
+        );
+    }
     let raw_route = boot_raw.is_some() || raw_eval.raw;
     let reset = reset || raw_eval.reset || raw_reset;
     let mut rr_ran = false;
