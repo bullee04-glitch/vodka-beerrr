@@ -176,7 +176,7 @@ fn release_refs(refs: impl IntoIterator<Item = usize>) {
 
 static EMPTY_LISTS_ELIDED: AtomicU64 = AtomicU64::new(0);
 
-#[allow(dead_code)] // Available to the host's telemetry.
+#[cfg(test)]
 pub(crate) fn empty_lists_elided() -> u64 {
     EMPTY_LISTS_ELIDED.load(Relaxed)
 }
@@ -349,14 +349,15 @@ impl Front {
         let dispatch = op == Plain::DISPATCH as u64
             || op == Plain::DISPATCH_X as u64
             || op == Plain::EXECUTE_INDIRECT as u64;
-        if dispatch && self.captures_surfaces {
+        let captures = dispatch && self.captures_surfaces;
+        if captures {
             // Publish producer membership before the chunk can become runnable.
             self.recording.as_ref().unwrap().surface_producer.store(true, Release);
         }
         // Include the header in the same append. Only the following words count as arguments.
         command[0] |= (N as u64 - 1) << 16;
         self.words.extend_from_slice(&command);
-        if self.words.len() >= chunk() {
+        if captures || self.words.len() >= chunk() {
             self.hand_over();
         }
     }
@@ -1827,6 +1828,20 @@ impl Drop for Recording {
         self.retire_back(&BACKS);
         // A partial recording can still refer to its words while close flushes it.
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        // Only untranslated chunks still own their payloads (finished ones
+        // had theirs consumed by the translator).
+        for chunk in &inner.chunks[inner.finished..] {
+            for (op, args) in commands(chunk) {
+                if op == UPLOAD {
+                    // SAFETY: allocate_upload records each owned box exactly once.
+                    unsafe { drop(Box::from_raw(args[0] as *mut Upload)) };
+                }
+                if op == RR_EVALUATE {
+                    // SAFETY: defer_rr_evaluate records one owned callback once.
+                    unsafe { drop(Box::from_raw(args[0] as *mut RrEvaluate)) };
+                }
+            }
+        }
         give_back(inner.take_all());
         release_refs(inner.refs.drain(..));
     }
@@ -2307,9 +2322,8 @@ fn submitted_prefix(lists: &[This], graphics: bool, mut send: Option<impl FnOnce
     // layouts of the earlier lists collected (larp-more-better v0.8.1,
     // GPL-3.0-or-later). This must precede the drain below, or the tail
     // would translate before its producers are published.
-    {
-        let mut published = 0;
-        for (index, title_list) in rr_tails {
+    let mut published = 0;
+    for (index, title_list) in rr_tails {
             if graphics {
                 finish_rr_prefix(&slots[published..index], sequence);
                 if let Some(recording) = &slots[index]
@@ -2331,7 +2345,6 @@ fn submitted_prefix(lists: &[This], graphics: bool, mut send: Option<impl FnOnce
                 finish_rr_prefix(&slots[index..=index], sequence);
             }
             published = index + 1;
-        }
     }
     if !pending.is_empty() {
         // Immediately elevate any worker already translating an in-flight
@@ -2415,6 +2428,13 @@ fn submitted_prefix(lists: &[This], graphics: bool, mut send: Option<impl FnOnce
                     waits += 1;
                 }
             }
+        }
+    }
+    // Surface lists in batches without an evaluate can feed a later
+    // submission (larp-more-better v0.8.1): publish what the tails did not.
+    if graphics {
+        for producer in slots[published..].iter().flatten() {
+            publish_surfaces(producer, sequence);
         }
     }
     drop(priority);
@@ -3182,6 +3202,12 @@ fn translate_run<'a>(
             if back.host.is_some() && !*skip {
                 back.state.upload_block(place, size);
             }
+            continue;
+        }
+        if op == RR_EVALUATE && *skip {
+            // SAFETY: the front allocates one owned callback for this command;
+            // an abandoned recording's is dropped here, never run.
+            drop(unsafe { Box::from_raw(w[0] as *mut RrEvaluate) });
             continue;
         }
         if *skip && op != CLOSE && op != RESET {
@@ -4832,14 +4858,14 @@ mod elision_tests {
                 f.begin(0, std::ptr::null());
                 let rec = f.recording.clone().unwrap();
                 // Reserve the translator to inspect both writers' handoffs.
-                // Only UPLOAD owns data, so give it a real box and drain it.
+                // UPLOAD and RR_EVALUATE own data, so give them real boxes and drain them.
                 held(&rec.inner).scheduled = true;
-                let arg = if op == UPLOAD {
-                    Box::into_raw(Box::new(Upload {
+                let arg = match op {
+                    UPLOAD => Box::into_raw(Box::new(Upload {
                         block: vec![0; 16], place: 0, size: 16, _lifetime: None,
-                    })) as u64
-                } else {
-                    0
+                    })) as u64,
+                    RR_EVALUATE => Box::into_raw(Box::new(Box::new(|_: This| {}) as RrEvaluate)) as u64,
+                    _ => 0,
                 };
                 if blob {
                     f.put_with(op, &[arg], &[]);
@@ -4852,7 +4878,7 @@ mod elision_tests {
                 assert!(!rec.done());
                 assert_eq!(rec.handed.load(Acquire), 1);
                 assert_eq!(held(&rec.inner).chunks[0].last(), Some(&CLOSE));
-                if op == UPLOAD {
+                if op == UPLOAD || op == RR_EVALUATE {
                     assert!(rec.run(true).is_none() && rec.done());
                 }
             }

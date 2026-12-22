@@ -1,4 +1,3 @@
-#![allow(dead_code)] // Phase 1b: the lowering hooks do not consume these yet.
 use super::Feed;
 
 pub(in crate::emit) const OPAQUE: u64 = 0xfd83_93c7_f4e0_e3da;

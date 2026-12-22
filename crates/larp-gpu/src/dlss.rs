@@ -1141,10 +1141,9 @@ pub(crate) fn live_sizes() -> Option<([u32; 2], [u32; 2])> {
     (rw > 0 && rh > 0 && ow > 0 && oh > 0).then_some(([rw, rh], [ow, oh]))
 }
 
-/// Whether DLSS Ray Reconstruction is actively denoising this run.
-/// VODKA GAP: LMB also checks the G-buffer watch and a broken flag; Vodka
-/// has the packed RR readiness instead (from larp-more-better v0.8.1,
-/// GPL-3.0-or-later).
+/// Whether DLSS Ray Reconstruction is actively denoising this run: the
+/// packed RR's readiness (from larp-more-better v0.8.1, GPL-3.0-or-later;
+/// LMB also watches the G-buffer and a broken flag).
 pub fn rr_active() -> bool {
     crate::rr::ready()
 }
@@ -2027,15 +2026,34 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
     let title_mask = resource(MASK_OFFSET);
+    // The title's jitter, sanitized before negation (larp-more-better
+    // v0.8.1): the raw chain reads it pre-negation, NGX the signed copy.
+    let mut title_jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
+    for j in &mut title_jitter {
+        if !j.is_finite() {
+            *j = 0.0;
+        }
+    }
     let jitter = signed_jitter(
-        [read(desc, 0x168), read(desc, 0x16C)],
+        title_jitter,
         dlss_negates(ctx.fsr.is_some(), ctx.xess.is_some(), NGX.get().map(|ngx| ngx.negate_jitter)),
     );
-    let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
+    let mut scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
+    for s in &mut scale {
+        if !s.is_finite() || *s == 0.0 {
+            *s = 1.0;
+        }
+    }
     let render: [u32; 2] = [read(desc, 0x178), read(desc, 0x17C)];
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
-    let frame_ms: f32 = read(desc, 0x190);
-    let pre_exposure: f32 = read(desc, 0x194);
+    let frame_ms: f32 = {
+        let raw: f32 = read(desc, 0x190);
+        if raw.is_finite() && raw >= 0.0 { raw } else { 16.667 }
+    };
+    let pre_exposure: f32 = {
+        let raw: f32 = read(desc, 0x194);
+        if raw.is_finite() && raw > 0.0 { raw } else { 1.0 }
+    };
     let reset = read::<u8>(desc, 0x198) != 0;
     let dispatch_flags: u32 = read(desc, 0x1AC);
     if dispatch_flags != 0 && ctx.fsr.is_none() && ctx.xess.is_none() {
@@ -2227,7 +2245,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
         });
 
         let trace_camera = boot_raw
-            .and_then(|frame| depth_res.and_then(|d| crate::rrraw::boot_trace_camera(frame, d, render, jitter)));
+            .and_then(|frame| depth_res.and_then(|d| crate::rrraw::boot_trace_camera(frame, d, render, title_jitter)));
         let raw_matrices = if boot_raw.is_some() {
             trace_camera
                 .and_then(|camera| raw_trace_camera_matrices(camera, render, planes, fov, depth_inverted))
@@ -2282,7 +2300,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                                 .ok_or("no trace camera for the raw evaluate")?;
                             let trace = crate::rrraw::boot_hit_trace(frame, scene_depth, render, camera)?;
                             crate::rrraw::record_surface_chain(
-                                list, &trace, scene_depth, &guides.albedo, targets, jitter, frame.token, surface_key,
+                                list, &trace, scene_depth, &guides.albedo, targets, title_jitter, frame.token, surface_key,
                             )
                         })();
                         match result {
@@ -2308,7 +2326,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                             normals: &guides.normals,
                             hit,
                         };
-                        crate::rrraw::guide_hit(list, depth_res, &guides.albedo, targets, render, jitter)
+                        crate::rrraw::guide_hit(list, depth_res, &guides.albedo, targets, render, title_jitter)
                     }
                     None => false,
                 }
@@ -2340,7 +2358,14 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                         map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
                         map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());
                         map.set_resource(c"GBuffer.Roughness", guides.roughness.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
-                        map.set_resource(c"DLSSD.SpecularHitDistance", guides.hit.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
+                        // A raw hit that the chain could not write is not bound:
+                        // the texture would be stale (larp-more-better v0.8.1).
+                        let hit_bound = if raw_route { rr_hit } else { guides.hit.is_some() };
+                        map.set_resource(c"DLSSD.SpecularHitDistance", if hit_bound {
+                            guides.hit.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw)
+                        } else {
+                            std::ptr::null_mut()
+                        });
                         map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", rr_reactive.unwrap_or(std::ptr::null_mut()));
                         map.set_resource(c"GBuffer.SpecularMvec", guides.specular_mv.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
                         map.set_pointer(c"WorldToViewMatrix", wtv.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
@@ -2459,16 +2484,18 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                     vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
                 },
             );
-            // The raw chain's boot frame hears of this evaluate once its
-            // submission is signalled (larp-more-better v0.8.1,
-            // GPL-3.0-or-later); the consumer checks the fence first.
-            if let Some(frame) = raw_exit.boot.take() {
-                let (hit, reconstructed) = (rr_hit, rr_ran);
-                list.after_signal(move |fence| {
-                    let submitted = fence.queue == crate::queues::GRAPHICS && fence.value != u64::MAX;
-                    crate::rrraw::state::boot_evaluated(frame, hit && submitted, reconstructed && submitted, submitted);
-                });
-            }
+        }
+
+        // The raw chain's boot frame hears of this evaluate once its
+        // submission is signalled, even when the evaluate failed
+        // (larp-more-better v0.8.1, GPL-3.0-or-later); the consumer checks
+        // the fence first.
+        if let Some(frame) = raw_exit.boot.take() {
+            let (hit, reconstructed) = (rr_hit, rr_ran);
+            list.after_signal(move |fence| {
+                let submitted = fence.queue == crate::queues::GRAPHICS && fence.value != u64::MAX;
+                crate::rrraw::state::boot_evaluated(frame, hit && submitted, reconstructed && submitted, submitted);
+            });
         }
     });
     let raw_result = if raw_eval.raw {
@@ -3103,5 +3130,44 @@ mod tests {
                 assert_eq!(perf_quality(width as f32 / output as f32), expected, "{output} at {scale}");
             }
         }
+    }
+
+    thread_local! {
+        static RAW_REPORTS: std::cell::RefCell<Vec<Option<bool>>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn record_raw_report(reconstructed: Option<bool>) -> bool {
+        RAW_REPORTS.with(|reports| reports.borrow_mut().push(reconstructed));
+        reconstructed == Some(true)
+    }
+
+    fn raw_reports() -> Vec<Option<bool>> {
+        RAW_REPORTS.with(|reports| std::mem::take(&mut *reports.borrow_mut()))
+    }
+
+    #[test]
+    fn rr_raw_evaluate_that_leaves_by_any_exit_reports_exactly_once() {
+        let early_return = || {
+            let _exit = super::RawExit::new(true, record_raw_report);
+        };
+        early_return();
+        assert_eq!(raw_reports(), [None], "an exit that never reached the evaluate reports that nothing ran");
+
+        let mut exit = super::RawExit::new(true, record_raw_report);
+        assert!(exit.report(Some(true)));
+        drop(exit);
+        assert_eq!(raw_reports(), [Some(true)], "a reported evaluate is not reported again on the way out");
+
+        let mut refused = super::RawExit::new(true, record_raw_report);
+        assert!(!refused.report(Some(false)));
+        drop(refused);
+        assert_eq!(raw_reports(), [Some(false)]);
+
+        drop(super::RawExit::new(false, record_raw_report));
+        assert_eq!(raw_reports(), [], "the control: an evaluate that owes no report sends none");
+        let mut stock = super::RawExit::new(false, record_raw_report);
+        stock.report(Some(true));
+        drop(stock);
+        assert_eq!(raw_reports(), [Some(true)], "its own result still goes through the one report call");
     }
 }

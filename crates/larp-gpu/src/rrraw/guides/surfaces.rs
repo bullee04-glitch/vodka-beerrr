@@ -224,7 +224,10 @@ impl TitleView {
                 if self.copy.pooled() {
                     None
                 } else if let Some(prefix) = prefix.as_ref() {
-                    list.layout_from(&self.copy, 0, prefix_layout0(prefix, &self.copy))
+                    match prefix_layout0(prefix, &self.copy) {
+                        Some(layout) => list.layout_from(&self.copy, 0, Some(layout)),
+                        None => list.guide_layout_of_now(&self.copy, 0),
+                    }
                 } else {
                     list.guide_layout_of_now(&self.copy, 0)
                 }

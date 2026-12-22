@@ -35,15 +35,11 @@ use crate::dxbc::{Container, FourCC};
 use crate::ir::Reg;
 
 // Beer RR raw sites (ported from larp-more-better v0.8.1, GPL-3.0-or-later;
-// Beer lineage via Beer by Foxhound). Declared but not yet fed into the
-// translation key: the lowering hooks that consume them are the next step,
-// and wiring the feed before them would invalidate the shader cache for no
-// gain.
+// Beer lineage via Beer by Foxhound). The per-hash table feeds the
+// translation key (`rules_for`) and the lowering hooks consume them.
 #[path = "by_hash/rr_raw.rs"]
 pub(super) mod raw_sites;
-#[allow(unused_imports)] // Consumed by the lowering hooks in the next Phase 1b step.
 pub use raw_sites::{RR_RAW, RrRaw, rr_raw};
-#[allow(unused_imports)]
 pub(super) use raw_sites::with_rr_raw;
 
 /// A stretch of one program's code replaced by other code.

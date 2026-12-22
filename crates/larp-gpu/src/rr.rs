@@ -519,6 +519,14 @@ pub(crate) fn decode_raw(
     use crate::barriers;
     use crate::rrdecode::RecordError;
 
+    // As larp-more-better v0.8.1's rr_inputs: a failed or unavailable RR
+    // never decodes another frame (the dispatch falls back to SR).
+    if crate::rrdecode::failed() {
+        return Err("the guide decode pass failed to compile");
+    }
+    if !ready() {
+        return Err("Ray Reconstruction is not ready");
+    }
     let map = map().and_then(Result::ok).ok_or("raw RR requires a valid G-buffer mapping")?;
     if map.normals_kind != Normals::Oct24 || map.roughness != Roughness::Gloss(map.normals)
         || map.specular_kind != Specular::F0Squared

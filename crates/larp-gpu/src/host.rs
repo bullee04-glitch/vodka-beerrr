@@ -15542,7 +15542,6 @@ impl HostList {
     }
 
     #[inline(always)]
-    #[allow(dead_code)] // Consumed by the static RT parameter mask.
     pub(crate) fn rt_write_epoch(&self) -> u64 {
         self.rt_write_epoch.load(Ordering::Relaxed)
     }
@@ -15572,7 +15571,7 @@ impl HostList {
     /// written where the entry says so.
     pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
         if crate::rrraw::armed() && !copy.pooled()
-            && !matches!(layout, crate::barriers::LAYOUT_KEEP | crate::barriers::LAYOUT_UNDEFINED)
+            && layout != crate::barriers::LAYOUT_KEEP
             && crate::barriers::subresource_in_range(copy.shape(), sub, 0)
         {
             copy.note_recorded_layout0(layout);

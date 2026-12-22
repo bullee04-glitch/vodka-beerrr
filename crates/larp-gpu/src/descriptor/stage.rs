@@ -1622,7 +1622,6 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
 
 /// As for `quick`, the caller must already have named the slot on a live list.
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // Consumed by the drawing path in the next integration.
 pub(crate) struct QuickMeta {
     pub(crate) index: u32,
     pub(crate) texture: bool,
