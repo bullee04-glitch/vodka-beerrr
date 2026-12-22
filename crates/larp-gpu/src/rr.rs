@@ -730,8 +730,8 @@ pub(crate) fn record_mask_only(
     render: [u32; 2],
     color: Option<&ID3D12Resource>,
     masks: crate::dlss::RrMasks,
-) -> Option<ID3D12Resource> {
-    let map = map().and_then(Result::ok)?;
+) -> (Option<ID3D12Resource>, Option<ID3D12Resource>) {
+    let Some(map) = map().and_then(Result::ok) else { return (None, None) };
     convert::record_mask(list, render, convert::Kinds::of(map), color, &masks)
 }
 

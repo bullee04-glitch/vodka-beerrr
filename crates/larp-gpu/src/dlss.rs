@@ -2535,11 +2535,12 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
         });
         let combining = masks.is_some();
         // The raw path runs only the mask part of the conversion, keeping
-        // LMB's combined bias mask (reactive + transparency + firefly).
-        let combined = if boot_raw.is_some() && want_masks {
-            masks.clone().and_then(|masks| crate::rr::record_mask_only(list, render, color_res.as_ref(), masks))
+        // LMB's combined bias mask (reactive + transparency + firefly) and
+        // its sanitized InColor.
+        let (combined, sanitized) = if boot_raw.is_some() {
+            crate::rr::record_mask_only(list, render, color_res.as_ref(), masks.clone().unwrap_or_default())
         } else {
-            None
+            (None, None)
         };
         let scene_depth = depth_res.as_ref();
         let trace_camera = boot_raw.and_then(|frame| {
@@ -2634,7 +2635,9 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                 let result = {
                     let _held = lock();
                     evaluate_with_history(&feature.last_evaluated, dispatch, rr_reset, |reset| {
-                        set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, reset);
+                        // LMB gives NGX the sanitized InColor when it could be made.
+                        let in_color = sanitized.as_ref().map_or(color, Interface::as_raw);
+                        set_eval_common(&map, in_color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, reset);
                         map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.albedo.as_raw());
                         map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
                         map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());

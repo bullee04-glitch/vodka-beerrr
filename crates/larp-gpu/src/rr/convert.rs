@@ -94,6 +94,12 @@ RWTexture2D<unorm float> reactive_out : register(u4);
 // For keep_water alone.
 RWTexture2D<float> water_depth_out : register(u5);
 RWTexture2D<unorm float4> water_out : register(u6);
+// The sanitized colour of the raw RR path.
+RWTexture2D<float4> color_out : register(u7);
+
+float clean_hdr(float v) {
+    return (isfinite(v) && v > 0.0) ? min(v, 65000.0) : 0.0;
+}
 
 float3 oct24(float3 gba) {
     uint3 b = (uint3)round(saturate(gba) * 255.0);
@@ -184,9 +190,12 @@ void scene(uint3 id) {
         }
         reactive_out[id.xy] = bias;
     }
-    // Mask-only: the raw RR path wants the combined bias mask, not another
-    // G-buffer conversion.
+    // Mask-only: the raw RR path wants the combined bias mask and a
+    // sanitized colour, not another G-buffer conversion.
     if ((flags & 32u) != 0u) {
+        float4 c = color_in[id.xy];
+        float alpha = isfinite(c.w) ? saturate(c.w) : 1.0;
+        color_out[id.xy] = float4(clean_hdr(c.x), clean_hdr(c.y), clean_hdr(c.z), alpha);
         return;
     }
     float4 normal_texel = normals_in[id.xy];
@@ -280,7 +289,7 @@ const CONSTANTS: u32 = 16;
 const SRVS: u32 = 11;
 /// The table's unordered access views, `u0..u6`, after the SRVs: the [`GUIDES`], then the kept
 /// water's depth and surface ([`super::water`]).
-const UAVS: u32 = 7;
+const UAVS: u32 = 8;
 
 /// The root table's ranges, as [`Table`] fills a slot.
 fn ranges() -> [D3D12_DESCRIPTOR_RANGE; 2] {
@@ -897,29 +906,62 @@ pub(super) fn record(
     Ok(outputs)
 }
 
+/// Maps an HDR InColor texture format to its UAV-compatible typed format.
+fn sanitize_color_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    Some(match format {
+        DXGI_FORMAT_R16G16B16A16_TYPELESS | DXGI_FORMAT_R16G16B16A16_FLOAT => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R11G11B10_FLOAT => DXGI_FORMAT_R11G11B10_FLOAT,
+        DXGI_FORMAT_R32G32B32A32_TYPELESS | DXGI_FORMAT_R32G32B32A32_FLOAT => DXGI_FORMAT_R32G32B32A32_FLOAT,
+        DXGI_FORMAT_R10G10B10A2_TYPELESS | DXGI_FORMAT_R10G10B10A2_UNORM => DXGI_FORMAT_R10G10B10A2_UNORM,
+        DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM => DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R16G16B16A16_UNORM => DXGI_FORMAT_R16G16B16A16_UNORM,
+        _ => return None,
+    })
+}
+
+/// The held sanitized-colour target of the mask-only run.
+static MASK_COLOR: Mutex<Option<([u32; 2], DXGI_FORMAT, ID3D12Resource)>> = Mutex::new(None);
+
+fn mask_color(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
+    let mut held = MASK_COLOR.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((kept_size, kept_format, texture)) = held.as_ref()
+        && *kept_size == size && *kept_format == format
+    {
+        return Some(texture.clone());
+    }
+    let texture = create_texture(device, size, format).ok()?;
+    *held = Some((size, format, texture.clone()));
+    Some(texture)
+}
+
 /// Runs only the mask part of the conversion over `render`: the combined
-/// title bias mask (reactive, transparency and firefly) for the raw RR path,
-/// which does not convert the G-buffer again. The G-buffer inputs are bound
-/// as null and never read; writes to the other guide targets are discarded.
+/// title bias mask (reactive, transparency and firefly) and the sanitized
+/// colour for the raw RR path, which does not convert the G-buffer again.
+/// The G-buffer inputs are bound as null and never read; writes to the other
+/// guide targets are discarded. Each result is `None` when it cannot be made.
 pub(super) fn record_mask(
     list: &HostList,
     render: [u32; 2],
     kinds: Kinds,
     color: Option<&ID3D12Resource>,
     masks: &crate::dlss::RrMasks,
-) -> Option<ID3D12Resource> {
-    let host = crate::host::host()?;
-    let made = made(&host.device, kinds).ok()?;
-    let outputs = targets(&host.device, render, [false, true]).ok()?;
-    let reactive = outputs.reactive.as_ref()?;
-    let table = Table::new(list, &host.device).ok()?;
+) -> (Option<ID3D12Resource>, Option<ID3D12Resource>) {
+    let none = (None, None);
+    let Some(host) = crate::host::host() else { return none };
+    let Ok(made) = made(&host.device, kinds) else { return none };
+    let Ok(outputs) = targets(&host.device, render, [false, true]) else { return none };
+    let Ok(table) = Table::new(list, &host.device) else { return none };
+    // SAFETY: live D3D12 resource, if any.
+    let color_desc = color.map(|t| unsafe { t.GetDesc() });
+    let color_format = color_desc.and_then(|desc| sanitize_color_format(desc.Format));
+    let color_target = color_format.and_then(|format| mask_color(&host.device, render, format));
+    let mask = outputs.reactive.as_ref().filter(|_| masks.iter().any(Option::is_some));
     for register in 0..4 {
         table.srv(register, None, DXGI_FORMAT_UNKNOWN);
     }
     table.srv(4, None, DXGI_FORMAT_R32_FLOAT);
-    // SAFETY: live D3D12 resource, if any.
-    let color_format = color.map_or(FORMAT, |t| unsafe { t.GetDesc() }.Format);
-    table.srv(5, color, color_format);
+    table.srv(5, color, color_desc.map_or(FORMAT, |desc| desc.Format));
     for (register, mask) in (6..).zip(masks) {
         let (resource, format) = mask.as_ref().map_or((None, REACTIVE_FORMAT), |(r, f)| (Some(r), *f));
         table.srv(register, resource, format);
@@ -928,16 +970,23 @@ pub(super) fn record_mask(
         table.srv(register, None, DXGI_FORMAT_UNKNOWN);
     }
     for (register, guide) in (0u32..).zip(GUIDES) {
-        table.uav(register, (register == 4).then_some(reactive), guide.format());
+        table.uav(register, (register == 4).then_some(mask).flatten(), guide.format());
     }
     table.uav(5, None, super::water::DEPTH);
     table.uav(6, None, super::water::SURFACE);
+    table.uav(7, color_target.as_ref(), color_format.unwrap_or(FORMAT));
     for (texture, _) in masks.iter().flatten() {
         list.keep(texture);
     }
     let has = Has { reactive: true, masks: masks.each_ref().map(Option::is_some), mask_only: true, ..Has::default() };
-    run(list, (&made.root, &made.pso), &table, &constants(render, None, has), &[reactive]);
-    outputs.reactive
+    let mut writes: SmallVec<[&ID3D12Resource; 2]> = SmallVec::new();
+    writes.extend(mask);
+    if let Some(color) = &color_target {
+        writes.push(color);
+    }
+    run(list, (&made.root, &made.pso), &table, &constants(render, None, has), &writes);
+    drop(writes);
+    (mask.cloned(), color_target)
 }
 
 #[cfg(test)]
@@ -1001,7 +1050,7 @@ mod tests {
             assert_eq!(SOURCE.matches(&format!("register(u{u})")).count(), 1, "u{u}");
         }
         assert!(!SOURCE.contains(&format!("register(u{UAVS})")));
-        assert_eq!(GUIDES.len() + 2, UAVS as usize, "the guides, and the kept water's depth and surface");
+        assert_eq!(GUIDES.len() + 3, UAVS as usize, "the guides, the kept water's depth and surface, and the sanitized colour");
 
         // The table as `Table` fills a slot: the SRVs, then the UAVs.
         let ranges = ranges();
@@ -1270,18 +1319,19 @@ mod tests {
     }
 
     #[test]
-    fn ring_holds_eighteen_views_a_slot() {
-        assert_eq!(VIEWS, 18);
-        assert_eq!(ring_descriptors(RING_SLOTS), 18 * RING_SLOTS as u32);
-        assert_eq!(ring_descriptors(2 * RING_SLOTS), 36 * RING_SLOTS as u32);
+    fn ring_holds_all_the_slot_s_views() {
+        assert_eq!(VIEWS, 19);
+        assert_eq!(ring_descriptors(RING_SLOTS), 19 * RING_SLOTS as u32);
+        assert_eq!(ring_descriptors(2 * RING_SLOTS), 38 * RING_SLOTS as u32);
     }
 
     #[test]
     fn a_slot_starts_a_whole_slot_of_views_after_the_one_before() {
         let step = 32;
+        let views = VIEWS as usize;
         assert_eq!(slot_offset(0, step), 0);
-        assert_eq!(slot_offset(1, step), 18 * 32);
-        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 18 * 32);
+        assert_eq!(slot_offset(1, step), views * 32);
+        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * views * 32);
     }
 
     #[test]
