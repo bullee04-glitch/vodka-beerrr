@@ -1993,6 +1993,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     // Beer RR: on a deferred thin front, the evaluate goes into an
     // RR_EVALUATE tail that runs after the preceding producer lists are
     // submitted (larp-more-better v0.8.1, GPL-3.0-or-later).
+    static DEFER_SEEN: AtomicU64 = AtomicU64::new(0);
+    let defer_seen = DEFER_SEEN.fetch_add(1, Relaxed);
+    if defer_seen < 8 && crate::rrraw::state::boot_mode() {
+        tracing::info!(
+            beer = crate::rrraw::beer_boot(),
+            surfaces = crate::rrraw::state::boot_surfaces(),
+            front = crate::list::is_deferred_front(title_list),
+            null = title_list.is_null(),
+            "LARP_RR_RAW_DEFER gate"
+        );
+    }
     if crate::rrraw::beer_boot()
         && crate::rrraw::state::boot_surfaces()
         && crate::list::is_deferred_front(title_list)
