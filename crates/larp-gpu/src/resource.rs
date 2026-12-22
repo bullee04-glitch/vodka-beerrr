@@ -1346,8 +1346,10 @@ pub(crate) struct HostTexture {
     /// its memory may be other members' too (for the Beer RR guides, from
     /// larp-more-better v0.8.1, GPL-3.0-or-later).
     pooled: bool,
-    /// Last recorded subresource-0 layout for an unsubmitted RR guide producer.
+    /// Last recorded subresource-0 layout for an RR guide producer, and the
+    /// app frame it was recorded for (a layout from another frame is stale).
     recorded_layout0: std::sync::atomic::AtomicU32,
+    recorded_layout0_frame: std::sync::atomic::AtomicU64,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -2230,6 +2232,7 @@ impl HostTexture {
             rest: None,
             pooled: false,
             recorded_layout0: std::sync::atomic::AtomicU32::new(layout),
+            recorded_layout0_frame: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -2240,12 +2243,23 @@ impl HostTexture {
         self.pooled
     }
 
-    pub(crate) fn note_recorded_layout0(&self, layout: u32) {
+    pub(crate) fn note_recorded_layout0(&self, layout: u32, frame: u64) {
+        self.recorded_layout0_frame.store(frame, std::sync::atomic::Ordering::Release);
         self.recorded_layout0.store(layout, std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) fn recorded_layout0(&self) -> u32 {
         self.recorded_layout0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The recorded subresource-0 layout only if it belongs to `frame`: a
+    /// layout left by an earlier frame says nothing of this one's barriers.
+    pub(crate) fn recorded_layout0_at(&self, frame: u64) -> Option<u32> {
+        let layout = self.recorded_layout0();
+        (layout != crate::barriers::LAYOUT_UNDEFINED
+            && layout != crate::barriers::LAYOUT_KEEP
+            && self.recorded_layout0_frame.load(std::sync::atomic::Ordering::Acquire) == frame)
+            .then_some(layout)
     }
 
     #[cfg(test)]

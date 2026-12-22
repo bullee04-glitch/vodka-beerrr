@@ -219,19 +219,30 @@ impl TitleView {
             writable: desc
                 .Flags
                 .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
-            layout: PREFIX_LAYOUTS.with(|prefix| {
-                let prefix = prefix.borrow();
+            layout: {
                 if self.copy.pooled() {
                     None
-                } else if let Some(prefix) = prefix.as_ref() {
-                    match prefix_layout0(prefix, &self.copy) {
-                        Some(layout) => list.layout_from(&self.copy, 0, Some(layout)),
-                        None => list.guide_layout_of_now(&self.copy, 0),
-                    }
                 } else {
-                    list.guide_layout_of_now(&self.copy, 0)
+                    let resolved = PREFIX_LAYOUTS.with(|prefix| {
+                        let prefix = prefix.borrow();
+                        if let Some(prefix) = prefix.as_ref() {
+                            match prefix_layout0(prefix, &self.copy) {
+                                Some(layout) => list.layout_from(&self.copy, 0, Some(layout)),
+                                None => list.guide_layout_of_now(&self.copy, 0),
+                            }
+                        } else {
+                            list.guide_layout_of_now(&self.copy, 0)
+                        }
+                    });
+                    match resolved {
+                        Some(layout) => Some(layout),
+                        // Nothing names it: take a layout the same frame
+                        // recorded for it, never an older one. A discard stays
+                        // a discard (it is refused, not resurrected).
+                        None => self.copy.recorded_layout0_at(crate::queue::presented() + 1),
+                    }
                 }
-            }),
+            },
         }
     }
 }

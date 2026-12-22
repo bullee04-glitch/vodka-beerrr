@@ -15574,7 +15574,7 @@ impl HostList {
             && layout != crate::barriers::LAYOUT_KEEP
             && crate::barriers::subresource_in_range(copy.shape(), sub, 0)
         {
-            copy.note_recorded_layout0(layout);
+            copy.note_recorded_layout0(layout, crate::queue::presented() + 1);
         }
         self.mark_dirty(DIRTY_NAMED | DIRTY_ENTRIES);
         let mut session = self.record.session();
