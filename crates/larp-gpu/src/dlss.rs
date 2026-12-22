@@ -2147,15 +2147,25 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     // The raw chain asks this evaluate to read its colour and needs to hear
-    // how it ended, once (larp-more-better v0.8.1, GPL-3.0-or-later).
-    let raw_eval = crate::rrraw::begin_eval(true);
+    // how it ended, once (larp-more-better v0.8.1, GPL-3.0-or-later). A Beer
+    // boot evaluate is its own route: `begin_eval` is stock there, the boot
+    // frame carries the token (as in larp-more-better v0.8.1's dispatch).
+    let boot_raw = crate::rrraw::state::boot_mode()
+        .then(crate::rrraw::state::boot_frame)
+        .flatten();
+    let raw_eval = if boot_raw.is_some() {
+        crate::rrraw::state::Eval::STOCK
+    } else {
+        crate::rrraw::begin_eval(true)
+    };
     let mut raw_exit =
         RawExit::new(raw_eval != crate::rrraw::state::Eval::STOCK, crate::rrraw::evaluated);
-    raw_exit.boot = crate::rrraw::state::boot_mode()
-        .then(crate::rrraw::state::boot_frame)
-        .flatten()
-        .filter(|_| raw_eval != crate::rrraw::state::Eval::STOCK);
-    let raw_reset = raw_exit.boot.is_some() && crate::rrraw::state::boot_eval_reset();
+    raw_exit.boot = boot_raw;
+    let raw_reset = boot_raw.is_some() && crate::rrraw::state::boot_eval_reset();
+    let surface_key = boot_raw
+        .filter(|frame| frame.token.knobs.guides)
+        .and_then(|_| crate::rrraw::guides::surfaces::capture_key());
+    let raw_route = boot_raw.is_some() || raw_eval.raw;
     let reset = reset || raw_eval.reset || raw_reset;
     let mut rr_ran = false;
     let mut rr_hit = false;
@@ -2170,7 +2180,8 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
         ran = true;
         // The colour's host copy once, for the upscaler and Ray Reconstruction both.
         let color_res = input_resource(list, title_color).cloned();
-        let found = (color_res.as_ref().map(Interface::as_raw), input(list, depth), input(list, vectors), output(list, out));
+        let depth_res = input_resource(list, depth);
+        let found = (color_res.as_ref().map(Interface::as_raw), depth_res.map(Interface::as_raw), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -2215,16 +2226,110 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
             r.as_raw()
         });
 
-        if let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref()) {
-            // The hit-distance guide this evaluate feeds the raw chain.
-            rr_hit = guides.hit.is_some();
+        let trace_camera = boot_raw
+            .and_then(|frame| depth_res.and_then(|d| crate::rrraw::boot_trace_camera(frame, d, render, jitter)));
+        let raw_matrices = if boot_raw.is_some() {
+            trace_camera
+                .and_then(|camera| raw_trace_camera_matrices(camera, render, planes, fov, depth_inverted))
+                .or_else(|| crate::dlssfg::camera_matrices(planes, fov, depth_inverted))
+        } else {
+            None
+        };
+        let guides = if let Some(frame) = boot_raw {
+            match (depth_res, raw_matrices.as_ref()) {
+                (Some(scene_depth), Some(matrices)) => match crate::rr::decode_raw(list, render, scene_depth, planes, depth_inverted, matrices) {
+                    Ok(decoded) => Some(decoded),
+                    Err(why) => {
+                        crate::rrraw::state::boot_refused(frame, why);
+                        static SAID: AtomicBool = AtomicBool::new(false);
+                        if !SAID.swap(true, Relaxed) {
+                            tracing::warn!(why, "Beer RR: the raw guide decoder refused; DLSS SR upscales this frame (said once)");
+                        }
+                        None
+                    }
+                },
+                (Some(_), None) => {
+                    crate::rrraw::state::boot_refused(frame, "no camera matrices for the raw decoder");
+                    None
+                }
+                (None, _) => {
+                    crate::rrraw::state::boot_refused(frame, "the raw evaluate has no scene depth");
+                    None
+                }
+            }
+        } else {
+            crate::rr::gather(list, render, ctx.flags, color_res.as_ref())
+        };
+        if let Some(guides) = guides {
+            // The raw chain writes this frame's hit distance (and the
+            // water/glass guide layers) into the decode targets before NGX
+            // reads them (larp-more-better v0.8.1, GPL-3.0-or-later).
+            let mut raw_failed = false;
+            let has_hit = if !raw_route {
+                guides.hit.is_some()
+            } else if let Some(frame) = boot_raw {
+                match guides.hit.as_ref() {
+                    Some(hit) => {
+                        let targets = crate::rrraw::guides::Targets {
+                            specular: &guides.specular,
+                            normals: &guides.normals,
+                            hit,
+                        };
+                        let result = (|| {
+                            let scene_depth = depth_res.ok_or("the raw evaluate has no scene depth")?;
+                            let camera = trace_camera
+                                .or_else(|| raw_matrices.map(crate::rrraw::hit::Camera::from_lh))
+                                .ok_or("no trace camera for the raw evaluate")?;
+                            let trace = crate::rrraw::boot_hit_trace(frame, scene_depth, render, camera)?;
+                            crate::rrraw::record_surface_chain(
+                                list, &trace, scene_depth, &guides.albedo, targets, jitter, frame.token, surface_key,
+                            )
+                        })();
+                        match result {
+                            Ok(()) => true,
+                            Err(why) => {
+                                crate::rrraw::state::boot_refused(frame, why);
+                                static SAID: AtomicBool = AtomicBool::new(false);
+                                if !SAID.swap(true, Relaxed) {
+                                    tracing::warn!(why, "Beer RR: the raw surface chain refused; DLSS SR upscales this frame (said once)");
+                                }
+                                raw_failed = true;
+                                false
+                            }
+                        }
+                    }
+                    None => false,
+                }
+            } else {
+                match guides.hit.as_ref() {
+                    Some(hit) => {
+                        let targets = crate::rrraw::guides::Targets {
+                            specular: &guides.specular,
+                            normals: &guides.normals,
+                            hit,
+                        };
+                        crate::rrraw::guide_hit(list, depth_res, &guides.albedo, targets, render, jitter)
+                    }
+                    None => false,
+                }
+            };
+            rr_hit = has_hit;
+            if raw_failed {
+                state.after_foreign(list);
+            }
             let request = FeatureRequest { packed: Some(guides.packed), ..request };
-            let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
+            let (feature, made) = if raw_failed {
+                (None, false)
+            } else {
+                ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request)
+            };
             if let Some(feature) = feature {
                 crate::cardzones::own(list, "layer: DLSS Ray Reconstruction");
                 let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
-                let wtv = guides.view.map(|v| v.world_to_view);
-                let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
+                let wtv = guides.view.map(|v| v.world_to_view).or(raw_matrices.map(|m| m[0]));
+                let vtc = raw_matrices
+                    .map(|m| m[1])
+                    .or_else(|| view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted));
                 let rr_reset = reset || crate::rr::switching(true);
                 let rr_reactive = bias_mask::for_dispatch(true, reactive, guides.reactive.as_ref().map(Interface::as_raw));
                 let result = {
@@ -2279,7 +2384,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                     crate::rr::took(true);
                     crate::rr::eval_succeeded();
                 }
-            } else {
+            } else if !raw_failed {
                 if made || guides.converted {
                     state.after_foreign(list);
                 }
