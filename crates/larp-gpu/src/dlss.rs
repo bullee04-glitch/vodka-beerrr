@@ -2158,6 +2158,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
     let raw_reset = raw_exit.boot.is_some() && crate::rrraw::state::boot_eval_reset();
     let reset = reset || raw_eval.reset || raw_reset;
     let mut rr_ran = false;
+    let mut rr_hit = false;
     let mut evaluated_reset = None;
     let mut ran = false;
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
@@ -2215,6 +2216,8 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
         });
 
         if let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref()) {
+            // The hit-distance guide this evaluate feeds the raw chain.
+            rr_hit = guides.hit.is_some();
             let request = FeatureRequest { packed: Some(guides.packed), ..request };
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
             if let Some(feature) = feature {
@@ -2355,8 +2358,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
             // submission is signalled (larp-more-better v0.8.1,
             // GPL-3.0-or-later); the consumer checks the fence first.
             if let Some(frame) = raw_exit.boot.take() {
-                let hit = crate::rrraw::replaces_hit();
-                let reconstructed = rr_ran;
+                let (hit, reconstructed) = (rr_hit, rr_ran);
                 list.after_signal(move |fence| {
                     let submitted = fence.queue == crate::queues::GRAPHICS && fence.value != u64::MAX;
                     crate::rrraw::state::boot_evaluated(frame, hit && submitted, reconstructed && submitted, submitted);
@@ -2364,7 +2366,12 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
             }
         }
     });
-    let _ = raw_exit.report(evaluated_reset.map(|_| rr_ran));
+    let raw_result = if raw_eval.raw {
+        evaluated_reset.map(|_| rr_ran && rr_hit)
+    } else {
+        evaluated_reset.map(|_| rr_ran)
+    };
+    let _ = raw_exit.report(raw_result);
     drop(raw_exit);
     if !ran {
         SKIPPED.fetch_add(1, Relaxed);

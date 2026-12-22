@@ -1380,7 +1380,15 @@ fn hit_chain(
         .map(|traced| (traced.distance.clone(), traced.owners.clone()))
         .ok_or("the trace of this frame is no longer held")?;
     let _readable = readable(list, [&copies.0, &copies.1])?;
-    record_surface_chain(list, &trace, depth, diffuse_albedo, targets, jitter, token, Some(surfaces::FrameKey::Legacy(frame)))
+    // In a raw boot the frame's captures are keyed by the submission (as
+    // larp-more-better v0.8.1's dispatch passes surface_key); otherwise by
+    // the title frame the trace was taken for.
+    let key = if state::boot_mode() && token.knobs.guides {
+        surfaces::capture_key()
+    } else {
+        Some(surfaces::FrameKey::Legacy(frame))
+    };
+    record_surface_chain(list, &trace, depth, diffuse_albedo, targets, jitter, token, key)
 }
 
 /// Records the optional layers with the matched trace's frame key and keeps their

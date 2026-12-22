@@ -5030,6 +5030,35 @@ mod chunk_tests {
     }
 
     #[test]
+    fn rrraw_prefix_scans_earlier_host_parts_in_recording_order() {
+        use super::super::{HostLease, Part};
+        use crate::barriers::{LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS};
+        let shader_resource =
+            windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32;
+        let host = crate::host::host().unwrap();
+        let copy = surfaces::test_owners_copy();
+        let record = |before, after| {
+            let list = host.new_list().unwrap();
+            list.stated(&copy, [0; 6], before, false);
+            list.stated(&copy, [0; 6], after, false);
+            list.close();
+            HostLease::new(Box::new(list))
+        };
+        let mut predecessor = boxed(0, std::ptr::null(), Made::Back);
+        {
+            let recorded = predecessor.recorded.get_mut().unwrap_or_else(|e| e.into_inner());
+            recorded.earlier.push(Part { waits: vec![], host: record(LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS) });
+            recorded.earlier.push(Part { waits: vec![], host: record(LAYOUT_UNORDERED_ACCESS, shader_resource) });
+            let tail = host.new_list().unwrap();
+            tail.close();
+            recorded.host = Some(HostLease::new(Box::new(tail)));
+        }
+        let mut layouts = vec![(copy.clone(), None)];
+        overlay_rr_prefix_layouts(std::ptr::from_ref(&*predecessor).cast(), &mut layouts);
+        assert_eq!(layouts[0].1, Some(shader_resource));
+    }
+
+    #[test]
     fn hand_over_counts_nonempty_chunks_across_a_pause() {
         let mut front = Front::default();
         front.begin(0, std::ptr::null());
