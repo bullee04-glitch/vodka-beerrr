@@ -25,6 +25,8 @@ pub(crate) use super::make::{QuadVariant, quad_variant};
 
 #[path = "compiler_guard.rs"]
 pub(crate) mod compiler_guard;
+#[path = "raw.rs"]
+mod raw;
 
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
@@ -1071,6 +1073,7 @@ impl FirstBind {
 
 /// Device objects and binding locations produced by the root/PSO builder.
 pub(crate) struct BuiltPipeline {
+    sibling: Option<Box<raw::RawSibling>>,
     pub(crate) bind_trace: Option<Box<BindTrace>>,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -2182,6 +2185,12 @@ impl HostPipeline {
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
+                sibling: bound.first().and_then(|stage| {
+                    let program = stage.shader.rr_raw_wanted()?;
+                    let bytes = root_blob.into_owned();
+                    let key = Box::new(move |code: &[u8]| blobs::name("compute", &bytes, &[code], "rr-raw"));
+                    Some(Box::new(raw::RawSibling::new(program, stage, &host.device, &root, key)))
+                }),
                 bind_trace: BindTrace::new(name),
                 compute: true,
                 mesh: false,
@@ -2249,6 +2258,7 @@ impl HostPipeline {
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
+                sibling: None,
                 bind_trace: BindTrace::new(name),
                 compute: false,
                 mesh: true,
@@ -2397,6 +2407,7 @@ impl HostPipeline {
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
         Some(HostPipeline {
+            sibling: None,
             bind_trace: BindTrace::new(blob),
             compute: false,
             mesh: false,
@@ -2894,6 +2905,7 @@ pub(super) mod tests {
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
+            rr_raw: OnceLock::new(),
         })
     }
 

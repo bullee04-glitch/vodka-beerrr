@@ -291,6 +291,12 @@ pub fn render_thread_hooked() {
     RENDER_THREAD.store(true, Relaxed);
 }
 
+/// Whether the title's frame reset has been hooked
+/// ([`reset_hooked`] was called): the Beer RR boot gate needs it.
+pub fn reset_request_hooked() -> bool {
+    RESET_REQUEST.load(Relaxed) != 0
+}
+
 /// Neither DLSS nor FSR can answer in this run: why, for [`status`].
 pub fn not_used(why: &str) {
     let _ = NOT_USED.set(why.to_owned());
@@ -355,6 +361,7 @@ fn taken() -> u64 {
 /// first test (module comment), and at every frame until the reset has
 /// taken it.
 pub fn render_frame_begins() {
+    crate::rrraw::guides::surfaces::render_frame_begins();
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
     if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
@@ -1138,6 +1145,82 @@ pub(crate) fn dispatch_sizes() -> Option<[u32; 4]> {
     (bits != 0).then(|| unpack_sizes(bits))
 }
 
+/// The actively dispatched `(render, output)` dimensions, if any
+/// (from larp-more-better v0.8.1, GPL-3.0-or-later).
+pub(crate) fn raw_render() -> Option<[u32; 2]> {
+    let [rw, rh, ..] = dispatch_sizes()?;
+    (rw > 0 && rh > 0).then_some([rw, rh])
+}
+
+/// Converts a float matrix of the frame generator's view into the packed
+/// f32 the RR camera path uses (Beer RR, from larp-more-better v0.8.1,
+/// GPL-3.0-or-later).
+fn gpu_camera_matrices(
+    cam: crate::rrhit::GpuCamera,
+    render: [u32; 2],
+    planes: [f32; 2],
+    fov: f32,
+    depth_inverted: bool,
+) -> Option<[[[f32; 4]; 4]; 2]> {
+    if planes.iter().any(|p| p.is_nan()) || render[0] == 0 || render[1] == 0 {
+        return None;
+    }
+    let near = f64::from(planes[0].min(planes[1]));
+    let far = f64::from(planes[0].max(planes[1]));
+    let aspect = if cam.scale[0] > 0.0 && cam.scale[1] > 0.0 {
+        f64::from(cam.scale[1] / cam.scale[0])
+    } else {
+        f64::from(render[0]) / f64::from(render[1])
+    };
+    let (to_clip_f64, _, _) = crate::dlssfg::perspective_lh(near, far, f64::from(fov), aspect, depth_inverted)?;
+    let to_clip = to_clip_f64.map(|row| row.map(|v| v as f32));
+    Some([cam.world_to_view_lh, to_clip])
+}
+
+/// Converts the trace pose through the same handedness and translation path
+/// as the stock resolve camera (Beer RR, from larp-more-better v0.8.1,
+/// GPL-3.0-or-later). The trace decoder has already converted the title's
+/// origin offset.
+pub(crate) fn raw_trace_camera_matrices(
+    camera: crate::rrraw::hit::Camera,
+    render: [u32; 2],
+    planes: [f32; 2],
+    fov: f32,
+    depth_inverted: bool,
+) -> Option<[[[f32; 4]; 4]; 2]> {
+    if (camera.projection[3][2] > 0.0) != depth_inverted {
+        return None;
+    }
+    let scale = [camera.projection[0][0], camera.projection[1][1]];
+    let camera = crate::rrhit::GpuCamera::from_rh_pose(camera.world_to_view, camera.position, scale)?;
+    gpu_camera_matrices(camera, render, planes, fov, depth_inverted)
+}
+
+pub(crate) fn live_sizes() -> Option<([u32; 2], [u32; 2])> {
+    let [rw, rh, ow, oh] = dispatch_sizes()?;
+    (rw > 0 && rh > 0 && ow > 0 && oh > 0).then_some(([rw, rh], [ow, oh]))
+}
+
+/// Whether DLSS Ray Reconstruction is actively denoising this run: the
+/// packed RR's readiness (from larp-more-better v0.8.1, GPL-3.0-or-later;
+/// LMB also watches the G-buffer and a broken flag).
+pub fn rr_active() -> bool {
+    crate::rr::ready()
+}
+
+/// Whether Ray Reconstruction is denoising the frames right now
+/// (from larp-more-better v0.8.1, GPL-3.0-or-later).
+pub fn rr_denoising() -> bool {
+    rr_active()
+}
+
+/// Whether a Ray Reconstruction call has failed at any point in this boot
+/// (from larp-more-better v0.8.1, GPL-3.0-or-later). VODKA GAP: Vodka keeps
+/// no broken flag; the packed RR's own state decides.
+pub(crate) fn rr_broken() -> bool {
+    false
+}
+
 /// Wait for the actual dispatch size when an upscaler is running.
 pub(crate) fn output_size() -> Option<(u32, u32)> {
     if on() {
@@ -1273,8 +1356,10 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale = format_args!("{}x{}", ctx.max_upscale[0], ctx.max_upscale[1]),
         "upscaler: the title made its FidelityFX context"
     );
+    // Reference-counted (as larp-more-better v0.8.1 has it) so a deferred
+    // Beer RR evaluate can hold the context past the recording.
     // SAFETY: the title's slot for the context.
-    unsafe { context.write(Box::into_raw(Box::new(ctx)).cast()) };
+    unsafe { context.write(Arc::into_raw(Arc::new(ctx)).cast_mut().cast()) };
     code
 }
 
@@ -1288,8 +1373,9 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     if ctx.is_null() {
         return FFX_PARAMETER;
     }
-    // SAFETY: made by `create_context`; the title destroys it once.
-    drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
+    // SAFETY: made by `create_context` (one Arc reference the title owns);
+    // the title destroys it once, any deferred evaluate's is already gone.
+    drop(unsafe { Arc::from_raw(ctx.cast::<Context>()) });
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
@@ -2114,7 +2200,6 @@ fn reactive_input<T, F: Fn(u32, u32)>(
 /// dispatch ([`crate::fsr::dispatch`]), else DLSS evaluated where the
 /// title's list stands.
 pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u32 {
-    let _zone = larp_tracy::zone!("upscaler: evaluate");
     if context.is_null() || desc.is_null() {
         return FFX_PARAMETER;
     }
@@ -2130,20 +2215,71 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     // SAFETY: made by `create_context`, alive until the title destroys it.
     let ctx = unsafe { &*ctx.cast::<Context>() };
     let title_list = read::<usize>(desc, 0x10) as This;
+    // Beer RR: on a deferred thin front, the evaluate goes into an
+    // RR_EVALUATE tail that runs after the preceding producer lists are
+    // submitted (larp-more-better v0.8.1, GPL-3.0-or-later).
+    if crate::rrraw::beer_boot()
+        && crate::rrraw::state::boot_surfaces()
+        && crate::list::is_deferred_front(title_list)
+    {
+        // The tail owns a reference of the context (the title keeps its
+        // own until destroy_context) and a copy of the description.
+        let owned = unsafe {
+            std::sync::Arc::increment_strong_count(ctx as *const Context);
+            std::sync::Arc::from_raw(ctx)
+        };
+        let description = unsafe { desc.cast::<[u8; 0x1b0]>().read_unaligned() };
+        let resources = [0x18, 0x48, 0x78, 0xA8, 0x138, MASK_OFFSET]
+            .map(|offset| read::<usize>(desc, offset) as This);
+        let accepted = crate::list::defer_rr_evaluate(title_list, &resources, move |back| {
+            crate::list::with_state(back, |list, _| list.hold(Box::new(owned.clone())));
+            let result = dispatch_recorded(&owned, description.as_ptr(), back);
+            if result != FFX_OK {
+                crate::host::fail(format_args!("deferred Beer RR evaluation failed ({result})"));
+            }
+        });
+        return if accepted { FFX_OK } else { FFX_PARAMETER };
+    }
+    dispatch_recorded(ctx, desc, title_list)
+}
+
+/// The recording of one upscaler dispatch (the raw Beer RR path may replay it
+/// from an RR_EVALUATE tail, on the submitted list `back`).
+fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
+    let _zone = larp_tracy::zone!("upscaler: evaluate");
     // `FfxApiResource`: the resource first, 0x30 bytes each.
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
     let title_mask = resource(MASK_OFFSET);
+    // The title's jitter, sanitized before negation (larp-more-better
+    // v0.8.1): the raw chain reads it pre-negation, NGX the signed copy.
+    let mut title_jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
+    for j in &mut title_jitter {
+        if !j.is_finite() {
+            *j = 0.0;
+        }
+    }
     let jitter = signed_jitter(
-        [read(desc, 0x168), read(desc, 0x16C)],
+        title_jitter,
         dlss_negates(ctx.fsr.is_some(), ctx.xess.is_some(), NGX.get().map(|ngx| ngx.negate_jitter)),
     );
-    let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
+    let mut scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
+    for s in &mut scale {
+        if !s.is_finite() || *s == 0.0 {
+            *s = 1.0;
+        }
+    }
     let render: [u32; 2] = [read(desc, 0x178), read(desc, 0x17C)];
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
-    let frame_ms: f32 = read(desc, 0x190);
-    let pre_exposure: f32 = read(desc, 0x194);
+    let frame_ms: f32 = {
+        let raw: f32 = read(desc, 0x190);
+        if raw.is_finite() && raw >= 0.0 { raw } else { 16.667 }
+    };
+    let pre_exposure: f32 = {
+        let raw: f32 = read(desc, 0x194);
+        if raw.is_finite() && raw > 0.0 { raw } else { 1.0 }
+    };
     let reset = read::<u8>(desc, 0x198) != 0;
     let dispatch_flags: u32 = read(desc, 0x1AC);
     if dispatch_flags != 0 && ctx.fsr.is_none() && ctx.xess.is_none() {
@@ -2254,6 +2390,29 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         return code;
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
+    // The raw chain asks this evaluate to read its colour and needs to hear
+    // how it ended, once (larp-more-better v0.8.1, GPL-3.0-or-later). A Beer
+    // boot evaluate is its own route: `begin_eval` is stock there, the boot
+    // frame carries the token (as in larp-more-better v0.8.1's dispatch).
+    let boot_raw = crate::rrraw::state::boot_mode()
+        .then(crate::rrraw::state::boot_frame)
+        .flatten();
+    let raw_eval = if boot_raw.is_some() {
+        crate::rrraw::state::Eval::STOCK
+    } else {
+        crate::rrraw::begin_eval(true)
+    };
+    let mut raw_exit =
+        RawExit::new(raw_eval != crate::rrraw::state::Eval::STOCK, crate::rrraw::evaluated);
+    raw_exit.boot = boot_raw;
+    let raw_reset = boot_raw.is_some() && crate::rrraw::state::boot_eval_reset();
+    let surface_key = boot_raw
+        .filter(|frame| frame.token.knobs.guides)
+        .and_then(|_| crate::rrraw::guides::surfaces::capture_key());
+    let raw_route = boot_raw.is_some() || raw_eval.raw;
+    let reset = reset || raw_eval.reset || raw_reset;
+    let mut rr_ran = false;
+    let mut rr_hit = false;
     let mut evaluated_reset = None;
     let mut ran = false;
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
@@ -2340,12 +2499,18 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         drop(restore_glass);
         if let Some(guides) = guides {
             let request = FeatureRequest { packed: Some(guides.packed), ..request };
-            let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
+            let (feature, made) = if raw_failed {
+                (None, false)
+            } else {
+                ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request)
+            };
             if let Some(feature) = feature {
                 crate::cardzones::own(list, "layer: DLSS Ray Reconstruction");
                 let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
-                let wtv = guides.view.map(|v| v.world_to_view);
-                let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
+                let wtv = guides.view.map(|v| v.world_to_view).or(raw_matrices.map(|m| m[0]));
+                let vtc = raw_matrices
+                    .map(|m| m[1])
+                    .or_else(|| view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted));
                 let rr_reset = reset || crate::rr::switching(true);
                 let generated = guides.reactive.as_ref().map(Interface::as_raw);
                 let title = if combining { generated.or(reactive) } else { reactive };
@@ -2358,7 +2523,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
                         map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());
                         map.set_resource(c"GBuffer.Roughness", guides.roughness.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
-                        map.set_resource(c"DLSSD.SpecularHitDistance", guides.hit.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
+                        // A raw hit that the chain could not write is not bound:
+                        // the texture would be stale (larp-more-better v0.8.1).
+                        let hit_bound = if raw_route { rr_hit } else { guides.hit.is_some() };
+                        map.set_resource(c"DLSSD.SpecularHitDistance", if hit_bound {
+                            guides.hit.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw)
+                        } else {
+                            std::ptr::null_mut()
+                        });
                         map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", rr_reactive.unwrap_or(std::ptr::null_mut()));
                         map.set_resource(c"GBuffer.SpecularMvec", guides.specular_mv.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
                         map.set_pointer(c"WorldToViewMatrix", wtv.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
@@ -2371,6 +2543,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 state.after_foreign(list);
                 list.hold(Box::new(feature));
                 evaluated_reset = result.map_err(crate::rr::eval_failed).ok();
+                rr_ran = evaluated_reset.is_some();
                 if evaluated_reset.is_some() {
                     *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner()) = Some(RrPicture {
                         dispatch,
@@ -2403,7 +2576,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     crate::rr::took(true);
                     crate::rr::eval_succeeded();
                 }
-            } else {
+            } else if !raw_failed {
                 if made || guides.converted {
                     state.after_foreign(list);
                 }
@@ -2520,7 +2693,26 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 },
             );
         }
+
+        // The raw chain's boot frame hears of this evaluate once its
+        // submission is signalled, even when the evaluate failed
+        // (larp-more-better v0.8.1, GPL-3.0-or-later); the consumer checks
+        // the fence first.
+        if let Some(frame) = raw_exit.boot.take() {
+            let (hit, reconstructed) = (rr_hit, rr_ran);
+            list.after_signal(move |fence| {
+                let submitted = fence.queue == crate::queues::GRAPHICS && fence.value != u64::MAX;
+                crate::rrraw::state::boot_evaluated(frame, hit && submitted, reconstructed && submitted, submitted);
+            });
+        }
     });
+    let raw_result = if raw_eval.raw {
+        evaluated_reset.map(|_| rr_ran && rr_hit)
+    } else {
+        evaluated_reset.map(|_| rr_ran)
+    };
+    let _ = raw_exit.report(raw_result);
+    drop(raw_exit);
     if !ran {
         SKIPPED.fetch_add(1, Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -2537,6 +2729,36 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     } else {
         crate::dlssfg::missed_upscale(ran.then_some(title_list));
         FFX_ERROR
+    }
+}
+
+/// The raw chain's report of one upscaler evaluate, owed exactly once
+/// (ported from larp-more-better v0.8.1, GPL-3.0-or-later).
+struct RawExit {
+    owed: bool,
+    boot: Option<crate::rrraw::state::BootFrame>,
+    report: fn(Option<bool>) -> bool,
+}
+
+impl RawExit {
+    fn new(owed: bool, report: fn(Option<bool>) -> bool) -> Self {
+        Self { owed, boot: None, report }
+    }
+
+    fn report(&mut self, reconstructed: Option<bool>) -> bool {
+        self.owed = false;
+        (self.report)(reconstructed)
+    }
+}
+
+impl Drop for RawExit {
+    fn drop(&mut self) {
+        if let Some(frame) = self.boot.take() {
+            crate::rrraw::state::boot_evaluated(frame, false, false, false);
+        }
+        if self.owed {
+            (self.report)(None);
+        }
     }
 }
 

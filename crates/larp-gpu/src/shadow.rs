@@ -6162,6 +6162,23 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     found(address, len).map(Found::shared)
 }
 
+/// Inspect a bound RR constant without creating a shadow or a loose window.
+pub(crate) fn peek_existing(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    let end = address.checked_add(len.max(1))?;
+    if crate::pieces::holds(address, len) {
+        return crate::pieces::answer(address);
+    }
+    if let Some((copy, ..)) = kept_with_span(address, end) {
+        return Some(copy);
+    }
+    let map = buffers();
+    let (_, entry, _) = holding_entry(&map, address, end)?;
+    if entry.object.as_ref().is_some_and(|object| !object.in_class()) {
+        return None;
+    }
+    entry.shadow.clone()
+}
+
 /// A registered buffer couldn't get its card allocation or initial upload.
 /// A later lookup can retry. Callers that would cache a null
 /// view or defer a read past the source's lifetime must distinguish this

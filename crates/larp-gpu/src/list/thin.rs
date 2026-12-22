@@ -421,7 +421,7 @@ fn release_refs(refs: impl IntoIterator<Item = usize>) {
 
 static EMPTY_LISTS_ELIDED: AtomicU64 = AtomicU64::new(0);
 
-#[allow(dead_code)] // Available to the host's telemetry.
+#[cfg(test)]
 pub(crate) fn empty_lists_elided() -> u64 {
     EMPTY_LISTS_ELIDED.load(Relaxed)
 }
@@ -483,6 +483,12 @@ impl Retained {
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
     words: Vec<u64>,
+    /// The bound pipeline dispatches into raw RR surface captures
+    /// (larp-more-better v0.8.1, GPL-3.0-or-later).
+    captures_surfaces: bool,
+    /// The list ends in a deferred RR evaluate: what follows it cannot be
+    /// translated before the lists before it are submitted.
+    deferred_rr: bool,
     /// COM objects (`Pipeline`, `Resource`, `Heap`, `Signature`, ...) referenced
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
@@ -549,6 +555,10 @@ impl Front {
                 // SAFETY: copy_texture_region records each owned snapshot once.
                 unsafe { drop(Box::from_raw(args[0] as *mut HairCopySnapshot)) };
             }
+            if op == RR_EVALUATE {
+                // SAFETY: defer_rr_evaluate records one owned callback once.
+                unsafe { drop(Box::from_raw(args[0] as *mut RrEvaluate)) };
+            }
         }
         self.words.clear();
         self.clear_refs();
@@ -561,10 +571,12 @@ impl Front {
             self.words = take_word_buf();
         }
         let recording = Arc::new(Recording::new(kind));
+        self.captures_surfaces = recording.surfaces.is_some() && crate::pipeline::captures_rr_surfaces(pipeline);
         self.recording = Some(recording);
         self.unrecorded.clear();
         self.has_work = false;
         self.handed_any = false;
+        self.deferred_rr = false;
         self.closed = false;
         self.submitted = false;
         self.retain(pipeline);
@@ -577,8 +589,19 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
-        self.has_work |= !is_pure_state_op(command[0]);
-        if carrier_breaker(command[0], &command[1..], write_waited)
+        let op = command[0];
+        self.has_work |= !is_pure_state_op(op);
+        if op == Plain::SET_PIPELINE as u64 && self.recording.as_ref().is_some_and(|r| r.surfaces.is_some()) {
+            self.captures_surfaces = crate::pipeline::captures_rr_surfaces(command[1] as This);
+        }
+        let dispatch = op == Plain::DISPATCH as u64
+            || op == Plain::DISPATCH_X as u64
+            || op == Plain::EXECUTE_INDIRECT as u64;
+        if dispatch && self.captures_surfaces {
+            // Publish producer membership before the chunk can become runnable.
+            self.recording.as_ref().unwrap().surface_producer.store(true, Release);
+        }
+        if carrier_breaker(op, &command[1..], write_waited)
             && let Some(recording) = &self.recording
         {
             recording.solo.store(true, Relaxed);
@@ -586,7 +609,7 @@ impl Front {
         // Include the header in the same append. Only the following words count as arguments.
         command[0] |= (N as u64 - 1) << 16;
         self.words.extend_from_slice(&command);
-        if self.words.len() >= chunk() {
+        if captures || self.words.len() >= chunk() {
             self.hand_over();
         }
     }
@@ -617,7 +640,10 @@ impl Front {
 
     fn hand_over(&mut self) {
         let Some(recording) = &self.recording else { return };
-        if self.words.is_empty() {
+        // A deferred RR tail stays in the front until release_rr_tail:
+        // handing it over would let a worker translate the evaluate before
+        // its producers are published (larp-more-better v0.8.1).
+        if self.words.is_empty() || self.deferred_rr {
             return;
         }
         // Closed fronts will not record again until `begin()`; leave them empty
@@ -685,7 +711,7 @@ impl Front {
         }
         // Zero arguments. Hand over once, without taking a replacement buffer.
         self.words.push(CLOSE);
-        if !self.handed_any && hold.is_some_and(|most| self.words.len() <= most) {
+        if !self.deferred_rr && !self.handed_any && hold.is_some_and(|most| self.words.len() <= most) {
             // As a hand-over, with no thread told: whoever needs it first
             // takes it ([`Recording::claim`], [`Batch::place`]).
             let words = std::mem::take(&mut self.words);
@@ -701,7 +727,9 @@ impl Front {
         } else {
             self.hand_over();
         }
-        self.clear_refs();
+        if !self.deferred_rr {
+            self.clear_refs();
+        }
     }
 }
 
@@ -2386,8 +2414,21 @@ static BACKS: [Mutex<Vec<usize>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::
 
 /// A title list's calls, handed over in chunks, and the list of ours they
 /// are made on.
+use crate::rrraw::guides::surfaces::{self, FrameKey};
+
+/// A foreign call recorded in a deferred tail, run once the lists before it
+/// have been submitted (larp-more-better v0.8.1, GPL-3.0-or-later).
+type RrEvaluate = Box<dyn FnOnce(This) + Send>;
+
 pub(crate) struct Recording {
     kind: u32,
+    /// The render frame this recording belongs to (none: no raw boot), for
+    /// the Beer RR guide captures (larp-more-better v0.8.1, GPL-3.0-or-later).
+    surfaces: Option<FrameKey>,
+    captures: Option<Arc<Mutex<surfaces::Held>>>,
+    rr_prefix: std::sync::OnceLock<(FrameKey, Arc<surfaces::PrefixLayouts>)>,
+    /// A dispatch of this recording captured raw RR surfaces.
+    surface_producer: AtomicBool,
     inner: Mutex<Inner>,
     /// Translated to its end.
     done: AtomicBool,
@@ -2534,10 +2575,68 @@ impl Inner {
     }
 }
 
+fn publish_surfaces(recording: &Recording, sequence: u64) {
+    if recording.surface_producer.load(Acquire)
+        && let (Some(key), Some(captures)) = (recording.surfaces, recording.captures.as_ref())
+    {
+        surfaces::publish(key.submitted(sequence), captures);
+    }
+}
+
+fn finish_rr_prefix(slots: &[Option<Arc<Recording>>], sequence: u64) {
+    for producer in slots.iter().flatten() {
+        producer.wait(true);
+        publish_surfaces(producer, sequence);
+    }
+}
+
+fn overlay_rr_prefix_layouts(back: This, layouts: &mut surfaces::PrefixLayouts) {
+    for host in super::host_lists_of(back) {
+        host.raw_surface_prefix_layouts(layouts);
+    }
+}
+
+/// Store the foreign call and all later commands in a tail that cannot be
+/// translated until the submitter has closed the preceding producer lists
+/// (larp-more-better v0.8.1, GPL-3.0-or-later).
+pub(crate) fn defer_rr_evaluate(this: This, resources: &[This], run: impl FnOnce(This) + Send + 'static) -> bool {
+    if !is_front(this) {
+        return false;
+    }
+    defer_rr_on_front(&mut locked_front(this), resources, Box::new(run))
+}
+
+fn defer_rr_on_front(front: &mut Front, resources: &[This], run: RrEvaluate) -> bool {
+    if front.closed || front.recording.is_none() {
+        return false;
+    }
+    front.hand_over();
+    front.deferred_rr = true;
+    for &resource in resources {
+        front.retain(resource);
+    }
+    front.put([RR_EVALUATE, Box::into_raw(Box::new(run)) as u64]);
+    true
+}
+
+fn release_rr_tail(front: &mut Front) {
+    front.deferred_rr = false;
+    front.hand_over();
+    front.clear_refs();
+}
+
 impl Recording {
     fn new(kind: u32) -> Self {
+        Self::with_surface_key(kind, surfaces::render_key())
+    }
+
+    fn with_surface_key(kind: u32, surfaces: Option<FrameKey>) -> Self {
         Recording {
             kind,
+            surfaces,
+            captures: surfaces.map(|_| Arc::new(Mutex::new(surfaces::Held::default()))),
+            rr_prefix: std::sync::OnceLock::new(),
+            surface_producer: AtomicBool::new(false),
             inner: Mutex::new(Inner {
                 trace: (trace_us() != 0).then(Arc::<RecordingTrace>::default),
                 ..Inner::default()
@@ -3001,7 +3100,14 @@ impl Recording {
             }
             // (A global table is read under [`reading`], at each draw.)
             let start = tracing.then(trace::Start::now);
-            let (calls, closed) = translate(back, &chunk, self);
+            let run = || {
+                surfaces::translating(self.surfaces, self.captures.clone(), || translate(back, &chunk, self))
+            };
+            let (calls, closed) = if let Some((key, layouts)) = self.rr_prefix.get() {
+                surfaces::submitted(*key, layouts.clone(), run)
+            } else {
+                run()
+            };
             if let Some(start) = start {
                 timing = Some(start.finish(calls, closed, worker));
             }
@@ -3015,18 +3121,21 @@ impl Drop for Recording {
         self.retire_back(&BACKS);
         // A partial recording can still refer to its words while close flushes it.
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-        if inner.held {
-            // Held for a submission that never came: no thread took its
-            // words, so the blocks they name are still theirs to free.
-            for chunk in &inner.chunks {
-                for (op, args) in commands(chunk) {
-                    if op == UPLOAD {
-                        // SAFETY: allocate_upload records each owned box exactly once.
-                        unsafe { drop(Box::from_raw(args[0] as *mut Upload)) };
-                    } else if op == COPY_TEXTURE_SNAPSHOT {
-                        // SAFETY: copy_texture_region records each owned snapshot once.
-                        unsafe { drop(Box::from_raw(args[0] as *mut HairCopySnapshot)) };
-                    }
+        // Only untranslated chunks still own their payloads (finished ones
+        // had theirs consumed by the translator). A held submission that
+        // never came has them all untranslated.
+        for chunk in &inner.chunks[inner.finished..] {
+            for (op, args) in commands(chunk) {
+                if op == UPLOAD {
+                    // SAFETY: allocate_upload records each owned box exactly once.
+                    unsafe { drop(Box::from_raw(args[0] as *mut Upload)) };
+                } else if op == COPY_TEXTURE_SNAPSHOT {
+                    // SAFETY: copy_texture_region records each owned snapshot once.
+                    unsafe { drop(Box::from_raw(args[0] as *mut HairCopySnapshot)) };
+                }
+                if op == RR_EVALUATE {
+                    // SAFETY: defer_rr_evaluate records one owned callback once.
+                    unsafe { drop(Box::from_raw(args[0] as *mut RrEvaluate)) };
                 }
             }
         }
@@ -3566,7 +3675,8 @@ impl crate::queue::ThinBatch<'_> {
     /// The lists of ours for a submission of `lists`, and its hold on their
     /// recordings, to keep until the lists are taken ([`Placing`]).
     pub(crate) fn translate(&mut self, lists: &[This]) -> (Vec<This>, Placing) {
-        submitted_prefix(lists, Some(|ready: &[This]| self.send_prefix(ready)))
+        let graphics = crate::queues::for_kind(self.queue.kind) == crate::queues::GRAPHICS;
+        submitted_prefix(lists, graphics, Some(|ready: &[This]| self.send_prefix(ready)))
     }
 
     /// Takes a submission off the title's lists without waiting for their
@@ -3604,23 +3714,70 @@ impl crate::queue::Translation for Batch {
 /// and inherit `ABOVE_NORMAL` priority on demand, promotes still-queued recordings
 /// largest-first to the front of [`READY`], wakes idle workers, and lets the
 /// submitting thread steal & translate queued work before waiting on in-flight lists.
-pub(crate) fn submitted_held(lists: &[This]) -> (Vec<This>, Placing) {
-    submitted_prefix(lists, None::<fn(&[This])>)
+pub(crate) fn submitted_held(lists: &[This], graphics: bool) -> (Vec<This>, Placing) {
+    submitted_prefix(lists, graphics, None::<fn(&[This])>)
 }
 
 /// [`submitted_held`] with nothing to take the lists: its hold ends at once.
 #[cfg(test)]
-pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
-    submitted_held(lists).0
+pub(crate) fn submitted(lists: &[This], graphics: bool) -> Vec<This> {
+    submitted_held(lists, graphics).0
 }
 
-fn submitted_prefix(lists: &[This], send: Option<impl FnOnce(&[This])>) -> (Vec<This>, Placing) {
+fn submitted_prefix(lists: &[This], graphics: bool, send: Option<impl FnOnce(&[This])>) -> (Vec<This>, Placing) {
+    let sequence = crate::queue::presented() + 1;
     // Finished on this thread, at once: it is ordered with the other
     // submissions by its placing alone.
     let mut batch = {
         let order = order();
         Batch::close(lists, true, &order)
     };
+    // Beer RR: a deferred tail runs only after the lists before it are
+    // submitted, its producer's guide captures published and the prefix
+    // layouts of the earlier lists collected (larp-more-better v0.8.1,
+    // GPL-3.0-or-later).
+    let mut rr_tails = Vec::new();
+    for (index, &l) in lists.iter().enumerate() {
+        if is_front(l) && locked_front(l).deferred_rr {
+            rr_tails.push((index, l));
+        }
+    }
+    let mut published = 0;
+    for (index, title_list) in rr_tails {
+        if graphics {
+            for producer in batch.slots[published..index].iter().flatten() {
+                producer.wait(true);
+                publish_surfaces(producer, sequence);
+            }
+            if let Some(recording) = &batch.slots[index]
+                && let Some(key) = recording.surfaces
+            {
+                let key = key.submitted(sequence);
+                let mut layouts = surfaces::prefix_views(key);
+                if !layouts.is_empty() {
+                    for (i, slot) in batch.slots[..index].iter().enumerate() {
+                        let back = slot.as_ref().map_or(lists[i], |recording| recording.back());
+                        if !back.is_null() {
+                            overlay_rr_prefix_layouts(back, &mut layouts);
+                        }
+                    }
+                }
+                let _ = recording.rr_prefix.set((key, Arc::new(layouts)));
+            }
+        }
+        release_rr_tail(&mut locked_front(title_list));
+        if graphics && let Some(producer) = &batch.slots[index] {
+            producer.wait(true);
+            publish_surfaces(producer, sequence);
+        }
+        published = index + 1;
+    }
+    if graphics {
+        for producer in batch.slots[published..].iter().flatten() {
+            producer.wait(true);
+            publish_surfaces(producer, sequence);
+        }
+    }
     let out = batch.finish(send, true);
     (out, Placing(batch))
 }
@@ -4536,6 +4693,7 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
+const RR_EVALUATE: u64 = after(19);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
 /// Hair colour-table copy with source bytes snapshotted on the recording thread (#4932).
@@ -5068,6 +5226,12 @@ fn translate_run<'a>(
             }
             continue;
         }
+        if op == RR_EVALUATE && *skip {
+            // SAFETY: the front allocates one owned callback for this command;
+            // an abandoned recording's is dropped here, never run.
+            drop(unsafe { Box::from_raw(w[0] as *mut RrEvaluate) });
+            continue;
+        }
         if *skip && op != CLOSE && op != RESET {
             if op == COPY_TEXTURE_SNAPSHOT {
                 // SAFETY: copy_texture_region records each owned snapshot once.
@@ -5281,6 +5445,14 @@ fn translate_run<'a>(
 /// borrowed recording. Whether it closed the list.
 #[inline(never)]
 fn translate_call(list: This, op: u64, w: &[u64], recording: &Recording) -> bool {
+    if op == RR_EVALUATE {
+        // SAFETY: the front allocates one owned callback for this command.
+        let evaluate = unsafe { Box::from_raw(w[0] as *mut RrEvaluate) };
+        if !recording.abandoned.load(Acquire) {
+            evaluate(list);
+        }
+        return false;
+    }
     let n = w.first().map_or(0, |&n| n as usize);
     match op {
         RESET => {
@@ -5530,10 +5702,10 @@ mod scheduler_tests {
         let gap: This = (&raw mut *missing).cast_const().cast();
         let front: This = (&raw mut *translated).cast_const().cast();
         assert_eq!(
-            submitted(&[gap, direct_ptr, front, gap, std::ptr::null(), front]),
+            submitted(&[gap, direct_ptr, front, gap, std::ptr::null(), front], true),
             [direct_ptr, back_ptr, std::ptr::null(), back_ptr]
         );
-        assert!(submitted(&[gap]).is_empty());
+        assert!(submitted(&[gap], true).is_empty());
     }
 
     #[test]
@@ -5568,7 +5740,7 @@ mod scheduler_tests {
                 jobs[2].mark_empty_done();
                 flushed.unwrap();
             });
-            let (all, _placing) = submitted_prefix(&lists, Some(|prefix: &[This]| {
+            let (all, _placing) = submitted_prefix(&lists, true, Some(|prefix: &[This]| {
                 assert_eq!(prefix, [ptr(0), ptr(1)]);
                 assert!(!records[2].done());
                 executed.extend_from_slice(prefix);
@@ -8922,7 +9094,7 @@ mod elision_tests {
             assert_eq!(f.words.capacity(), 0);
         }
         TLS_WORDS.with_borrow(|local| assert!(local.iter().any(|s| s.is_empty() && s.as_ptr() == storage)));
-        let lists = submitted(&[this, this]);
+        let lists = submitted(&[this, this], true);
         assert!(lists.is_empty() && detach_parts(&lists).is_empty());
         assert!(submitted_as(this).is_null());
     }
@@ -8959,14 +9131,16 @@ mod elision_tests {
                 f.begin(0, std::ptr::null());
                 let rec = f.recording.clone().unwrap();
                 // Reserve the translator to inspect both writers' handoffs.
-                // UPLOAD and COPY_TEXTURE_SNAPSHOT own data, so give each a real box and drain it.
+                // UPLOAD, COPY_TEXTURE_SNAPSHOT and RR_EVALUATE own data, so give each a real box and drain it.
                 held(&rec.inner).scheduled = true;
-                let arg = if op == UPLOAD {
-                    Box::into_raw(Box::new(Upload {
+                let arg = match op {
+                    UPLOAD => Box::into_raw(Box::new(Upload {
                         block: vec![0; 16], place: 0, size: 16, _lifetime: None,
                     })) as u64
                 } else if op == COPY_TEXTURE_SNAPSHOT {
                     Box::into_raw(Box::new(HairCopySnapshot(vec![0; 16].into_boxed_slice()))) as u64
+                } else if op == RR_EVALUATE {
+                    Box::into_raw(Box::new(Box::new(|_: This| {}) as RrEvaluate)) as u64
                 } else {
                     0
                 };
@@ -8981,7 +9155,7 @@ mod elision_tests {
                 assert!(!rec.done());
                 assert_eq!(rec.handed.load(Acquire), 1);
                 assert_eq!(held(&rec.inner).chunks[0].last(), Some(&CLOSE));
-                if op == UPLOAD || op == COPY_TEXTURE_SNAPSHOT {
+                if op == UPLOAD || op == RR_EVALUATE || op == COPY_TEXTURE_SNAPSHOT {
                     if op == COPY_TEXTURE_SNAPSHOT {
                         rec.abandoned.store(true, Release);
                     }
@@ -9081,7 +9255,7 @@ mod elision_tests {
         assert!(!rec.done());
         assert_eq!(rec.handed.load(Acquire), 2);
         assert!(rec.run(true).is_none() && rec.done());
-        assert_eq!(submitted(&[this]), [back]);
+        assert_eq!(submitted(&[this], true), [back]);
     }
 
     #[test]
@@ -9090,7 +9264,7 @@ mod elision_tests {
         let mut list = boxed(0, std::ptr::null(), Made::Front);
         let this: This = (&raw mut *list).cast_const().cast();
         assert_eq!(list_close(this), S_OK);
-        assert!(submitted(&[this]).is_empty());
+        assert!(submitted(&[this], true).is_empty());
         assert_eq!(list_reset(this, this, &pipeline), S_OK);
         let first = locked_front(this).recording.clone().unwrap();
         draw(this, 3, 1, 0, 0);
@@ -9100,12 +9274,12 @@ mod elision_tests {
         assert!(first.abandoned.load(Acquire));
         let next = locked_front(this).recording.clone().unwrap();
         assert!(!locked_front(this).has_work);
-        let lists = submitted(&[this]); // implicit close
+        let lists = submitted(&[this], true); // implicit close
         if !larp_tracy::ON && !crate::cardzones::times() {
             assert!(lists.is_empty() && next.done());
         }
         assert_eq!(list_close(this), S_OK);
-        assert_eq!(submitted(&[this]), lists);
+        assert_eq!(submitted(&[this], true), lists);
         assert_eq!(list_reset(this, this, &pipeline), S_OK);
         assert_eq!(Arc::strong_count(&next), 1);
         let last = Arc::downgrade(locked_front(this).recording.as_ref().unwrap());
@@ -9239,6 +9413,35 @@ mod chunk_tests {
         inner.finish_chunk(first);
         drop(inner.next_chunk().unwrap());
         assert_eq!(inner.take_all(), [vec![3], vec![1]]);
+    }
+
+    #[test]
+    fn rrraw_prefix_scans_earlier_host_parts_in_recording_order() {
+        use super::super::{HostLease, Part};
+        use crate::barriers::{LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS};
+        let shader_resource =
+            windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32;
+        let host = crate::host::host().unwrap();
+        let copy = surfaces::test_owners_copy();
+        let record = |before, after| {
+            let list = host.new_list().unwrap();
+            list.stated(&copy, [0; 6], before, false);
+            list.stated(&copy, [0; 6], after, false);
+            list.close();
+            HostLease::new(Box::new(list))
+        };
+        let mut predecessor = boxed(0, std::ptr::null(), Made::Back);
+        {
+            let recorded = predecessor.recorded.get_mut().unwrap_or_else(|e| e.into_inner());
+            recorded.earlier.push(Part { waits: vec![], host: record(LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS) });
+            recorded.earlier.push(Part { waits: vec![], host: record(LAYOUT_UNORDERED_ACCESS, shader_resource) });
+            let tail = host.new_list().unwrap();
+            tail.close();
+            recorded.host = Some(HostLease::new(Box::new(tail)));
+        }
+        let mut layouts = vec![(copy.clone(), None)];
+        overlay_rr_prefix_layouts(std::ptr::from_ref(&*predecessor).cast(), &mut layouts);
+        assert_eq!(layouts[0].1, Some(shader_resource));
     }
 
     #[test]
@@ -9639,7 +9842,7 @@ mod upload_tests {
                     scope.spawn(move || {
                         barrier.wait();
                         for _ in 0..4 {
-                            let lists = super::submitted(&[title as This, title as This]);
+                            let lists = super::submitted(&[title as This, title as This], true);
                             assert_eq!(lists, [addr as This; 2]);
                             assert_eq!(super::submitted_as(title as This), addr as This);
                             if worker < 2 {

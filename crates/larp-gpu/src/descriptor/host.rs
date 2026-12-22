@@ -3663,7 +3663,8 @@ pub(crate) fn try_buffer_copy(view: &View) -> MakeResult<BufferCopy> {
     Ok(buffer_copy_watched(view, None)?.and_then(|(copy, _)| copy))
 }
 
-#[cfg(feature = "diagnostics")]
+/// Optional lookup for capture and diagnostics. Callers that must propagate
+/// upload failures use [`try_buffer_copy`] instead.
 pub(crate) fn buffer_copy(view: &View) -> Option<BufferCopy> {
     try_buffer_copy(view).ok().flatten()
 }

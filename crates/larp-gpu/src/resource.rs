@@ -1350,6 +1350,14 @@ pub(crate) struct HostTexture {
     /// in, which holds the views' reads and the copies out of it). None
     /// for a title texture's host copy.
     rest: Option<u32>,
+    /// Whether it lies in the alias pool's heap (`crate::poolheap`), where
+    /// its memory may be other members' too (for the Beer RR guides, from
+    /// larp-more-better v0.8.1, GPL-3.0-or-later).
+    pooled: bool,
+    /// Last recorded subresource-0 layout for an RR guide producer, and the
+    /// app frame it was recorded for (a layout from another frame is stale).
+    recorded_layout0: std::sync::atomic::AtomicU32,
+    recorded_layout0_frame: std::sync::atomic::AtomicU64,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -1942,6 +1950,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         );
     }
     let mut host = HostTexture::new(texture, layout, committed && !r.host.placed.load(Relaxed), None);
+    // A placed texture may share its memory with another member of the heap.
+    host.pooled = !committed;
     host.filled = fills(&r.desc);
     if !casts.is_empty() {
         use crate::formatviews::{N, add};
@@ -2252,7 +2262,48 @@ impl HostTexture {
             noted: AtomicBool::new(false),
             low: AtomicBool::new(false),
             rest,
+            pooled: false,
+            recorded_layout0: std::sync::atomic::AtomicU32::new(layout),
+            recorded_layout0_frame: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Whether it lies in the alias pool's heap, where its memory may be
+    /// other members' too (for the Beer RR guides, from larp-more-better
+    /// v0.8.1, GPL-3.0-or-later).
+    pub(crate) fn pooled(&self) -> bool {
+        self.pooled
+    }
+
+    pub(crate) fn note_recorded_layout0(&self, layout: u32, frame: u64) {
+        self.recorded_layout0_frame.store(frame, std::sync::atomic::Ordering::Release);
+        self.recorded_layout0.store(layout, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn recorded_layout0(&self) -> u32 {
+        self.recorded_layout0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The recorded subresource-0 layout only if it belongs to `frame`: a
+    /// layout left by an earlier frame says nothing of this one's barriers.
+    pub(crate) fn recorded_layout0_at(&self, frame: u64) -> Option<u32> {
+        let layout = self.recorded_layout0();
+        (layout != crate::barriers::LAYOUT_UNDEFINED
+            && layout != crate::barriers::LAYOUT_KEEP
+            && self.recorded_layout0_frame.load(std::sync::atomic::Ordering::Acquire) == frame)
+            .then_some(layout)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> Self {
+        Self::new(texture, layout)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_pooled_for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> Self {
+        let mut copy = Self::new(texture, layout);
+        copy.pooled = true;
+        copy
     }
 
     /// A texture of the layer's own that rests in legacy state `rest`

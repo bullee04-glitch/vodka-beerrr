@@ -108,6 +108,8 @@ mod partial_wave_tests;
 mod buffer_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{classifier_uint, code_key, rules_for};
+// Beer RR raw sites (larp-more-better v0.8.1, GPL-3.0-or-later).
+pub use by_hash::{RR_RAW, RrRaw, rr_raw};
 pub mod sites;
 mod container;
 mod counted;
@@ -635,6 +637,17 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
         }
     }
     first
+}
+
+/// [`translate`] with the Beer RR raw reflection settings in scope
+/// (larp-more-better v0.8.1, GPL-3.0-or-later).
+pub fn translate_rr_raw(container: &[u8], raw: RrRaw) -> Result<HostShader, ShaderError> {
+    by_hash::with_rr_raw(raw, || translate(container))
+}
+
+/// [`rules_for`] of the translation [`translate_rr_raw`] makes.
+pub fn rules_for_rr_raw(container: &[u8], raw: RrRaw) -> [u8; 32] {
+    by_hash::with_rr_raw(raw, || rules_for(container))
 }
 
 /// [`translate`] with the forms of the host's wave size (or those [`lower::with_forced_wave32`]

@@ -39,6 +39,8 @@ fn fresh_frames() -> u64 {
 /// Override from `settings.rs`: 0 = unset (use env), 1 = off, 2 = on.
 static ASKED_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 static GIVEN_UP: AtomicBool = AtomicBool::new(false);
+// Sticky for the raw token ledger. Vodka's stock retry policy remains independent.
+static EVER_REFUSED: AtomicBool = AtomicBool::new(false);
 static FAILED_IN_A_ROW: AtomicU64 = AtomicU64::new(0);
 static USED: AtomicU64 = AtomicU64::new(0);
 static FELL_BACK: AtomicU64 = AtomicU64::new(0);
@@ -110,6 +112,9 @@ fn env_flag(name: &str) -> Option<bool> {
 }
 
 pub fn ask(on: Option<bool>) {
+    if crate::rrraw::beer_boot() && on != Some(true) {
+        return;
+    }
     let code = match on {
         None => 0,
         Some(false) => 1,
@@ -134,6 +139,10 @@ pub fn asked() -> bool {
 
 pub(crate) fn ready() -> bool {
     asked() && crate::dlss::rr_available() && !GIVEN_UP.load(Relaxed)
+}
+
+pub(crate) fn broken() -> bool {
+    EVER_REFUSED.load(Relaxed)
 }
 
 pub fn status() -> String {
@@ -504,6 +513,7 @@ pub(crate) fn eval_succeeded() {
 }
 
 pub(crate) fn creation_failed() {
+    EVER_REFUSED.store(true, Relaxed);
     let _ = fallback("NGX could not create the Ray Reconstruction feature");
 }
 
@@ -523,6 +533,7 @@ pub(crate) fn release_guides() {
 }
 
 pub(crate) fn eval_failed(code: u32) {
+    EVER_REFUSED.store(true, Relaxed);
     let _ = fallback(&format!("NGX EvaluateFeature refused Ray Reconstruction ({code:#x})"));
     if FAILED_IN_A_ROW.fetch_add(1, Relaxed) + 1 >= GIVE_UP_AFTER && !GIVEN_UP.swap(true, Relaxed) {
         tracing::warn!("Ray Reconstruction: {GIVE_UP_AFTER} consecutive NGX refusals; falling back to DLSS SR for this run");
@@ -543,7 +554,7 @@ pub(crate) struct Guides {
     _held: Vec<crate::resource::Held>,
 }
 
-fn fallback(why: &str) -> Option<Guides> {
+pub(crate) fn fallback(why: &str) -> Option<Guides> {
     FELL_BACK.fetch_add(1, Relaxed);
     static LAST: Mutex<String> = Mutex::new(String::new());
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -612,6 +623,99 @@ fn said_once(why: String) {
         tracing::info!("Ray Reconstruction: left out of the guides: {why} (said once)");
         said.push(why);
     }
+}
+
+/// The raw decoder writes packed normals and roughness plus a full-size R16F
+/// hit target even when the title's stock hit snapshot was deliberately skipped.
+/// Only the trace chain can make that target valid for NGX.
+pub(crate) fn decode_raw(
+    list: &HostList,
+    render: [u32; 2],
+    depth: &ID3D12Resource,
+    planes: [f32; 2],
+    depth_inverted: bool,
+    camera: &[[[f32; 4]; 4]; 2],
+) -> Result<Guides, &'static str> {
+    use crate::barriers;
+    use crate::rrdecode::RecordError;
+
+    // As larp-more-better v0.8.1's rr_inputs: a failed or unavailable RR
+    // never decodes another frame (the dispatch falls back to SR).
+    if crate::rrdecode::failed() {
+        return Err("the guide decode pass failed to compile");
+    }
+    if !ready() {
+        return Err("Ray Reconstruction is not ready");
+    }
+    let map = map().and_then(Result::ok).ok_or("raw RR requires a valid G-buffer mapping")?;
+    if map.normals_kind != Normals::Oct24 || map.roughness != Roughness::Gloss(map.normals)
+        || map.specular_kind != Specular::F0Squared
+        || !matches!(map.pass[map.albedo], 28 | 29) || map.pass[map.normals] != 28 || map.pass[map.specular] != 28
+    {
+        return Err("the raw guide decoder requires oct24 normals, gloss and squared F0");
+    }
+    let bound = gbuffer::latest_for(render).ok_or("no G-buffer for the raw render size")?;
+    if bound.frame != crate::queue::presented() + 1 {
+        return Err("no current G-buffer for the raw frame");
+    }
+    let mut held = Vec::with_capacity(3);
+    let mut enter = Vec::with_capacity(3);
+    let mut leave = Vec::with_capacity(3);
+    // Plan all three reads before resolving any aliases. The producer layout
+    // does not describe the destination of a placed-alias copy.
+    for slot in [map.albedo, map.normals, map.specular] {
+        let address = *bound.slots.get(slot).ok_or("missing raw G-buffer slot")?;
+        let pinned = crate::resource::held_texture(address).ok_or("released raw G-buffer guide")?;
+        let this = pinned.get();
+        let copy = crate::resource::host_copy(this).ok_or("no host copy for raw G-buffer guide")?;
+        // SAFETY: the pinned resource owns this live host texture.
+        let desc = unsafe { copy.texture.GetDesc() };
+        if desc.Width < u64::from(render[0]) || desc.Height < render[1] || desc.SampleDesc.Count != 1
+            || desc.DepthOrArraySize != 1 || !matches!(desc.Format.0, 27..=29)
+        {
+            return Err("incompatible raw G-buffer texture");
+        }
+        if crate::resource::alias_of(this).is_none()
+            && let Some(before) = list.guide_layout_of_now(&copy, 0)
+        {
+            if before == barriers::LAYOUT_UNDEFINED {
+                return Err("a raw G-buffer guide has no defined layout");
+            }
+            let [to, back] = barriers::around(&copy.texture, [0; 6], before, barriers::ACCESS_SHADER_RESOURCE);
+            if !enter.iter().any(|step: &barriers::Texture| step.resource() == to.resource()) {
+                enter.push(to);
+                leave.push(back);
+            }
+        }
+        held.push(pinned);
+    }
+    let input = |slot: usize| {
+        let texture = crate::dlss::input_resource(list, held[slot].get()).ok_or("raw guide resolution failed")?;
+        list.keep(texture);
+        Ok(texture)
+    };
+    let inputs = [input(0)?, input(1)?, input(2)?];
+    barriers::flush(list);
+    list.mark_work();
+    barriers::record_textures7(&list.list7, &enter);
+    let decoded = crate::rrdecode::record(list, inputs, srgb(map.pass[map.albedo]), render, Some(depth), planes, depth_inverted, camera);
+    barriers::record_textures7(&list.list7, &leave);
+    let (outputs, _) = decoded.map_err(|err| match err {
+        RecordError::Transient(why) | RecordError::Permanent(why) => why,
+    })?;
+    Ok(Guides {
+        albedo: outputs.albedo.clone(),
+        specular: outputs.specular.clone(),
+        normals: outputs.normal_roughness.clone(),
+        roughness: None,
+        hit: Some(outputs.hit_distance.clone()),
+        reactive: None,
+        specular_mv: None,
+        packed: true,
+        converted: true,
+        view: None,
+        _held: held,
+    })
 }
 
 pub(crate) fn gather(

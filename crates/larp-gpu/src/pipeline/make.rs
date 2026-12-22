@@ -5004,6 +5004,7 @@ mod tests {
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
+            rr_raw: OnceLock::new(),
         })
     }
 

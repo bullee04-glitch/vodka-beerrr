@@ -131,6 +131,9 @@ const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
+/// A layout that is left as it is (Beer RR guides, from larp-more-better
+/// v0.8.1, GPL-3.0-or-later).
+pub(crate) const LAYOUT_KEEP: u32 = u32::MAX - 1;
 pub(crate) const LAYOUT_COMMON: u32 = 0;
 const LAYOUT_GENERIC_READ: u32 = 1;
 const LAYOUT_RENDER_TARGET: u32 = 2;
@@ -220,12 +223,25 @@ const _: () = assert!(size_of::<Texture>() == size_of::<TextureRecord>());
 /// D3D12 Enhanced Barriers requires for buffer barriers).
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Buffer {
+pub(crate) struct Buffer {
     sync: [u32; 2],
     access: [u32; 2],
     resource: *mut core::ffi::c_void,
     offset: u64,
     size: u64,
+}
+
+impl Buffer {
+    /// A whole-resource buffer barrier (from larp-more-better v0.8.1,
+    /// GPL-3.0-or-later).
+    pub(crate) fn whole(
+        sync: [u32; 2],
+        access: [u32; 2],
+        resource: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    ) -> Self {
+        use windows::core::Interface;
+        Self { sync, access, resource: resource.as_raw(), offset: 0, size: u64::MAX }
+    }
 }
 
 /// A texture barrier on a host texture (`D3D12_TEXTURE_BARRIER`'s layout):
@@ -242,6 +258,13 @@ pub(crate) struct Texture {
     resource: *mut core::ffi::c_void,
     pub(crate) sub: [u32; 6],
     flags: u32,
+}
+
+impl Texture {
+    /// The texture the barrier names (a borrowed title resource).
+    pub(crate) fn resource(&self) -> *mut core::ffi::c_void {
+        self.resource
+    }
 }
 
 /// Every subresource of a texture, as a barrier's range.
@@ -537,6 +560,14 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
 
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
 /// list of the layer's own (nothing for none).
+/// Like [`record_textures`], using an already-held `ID3D12GraphicsCommandList7`
+/// (from larp-more-better v0.8.1, GPL-3.0-or-later).
+pub(crate) fn record_textures7(list7: &ID3D12GraphicsCommandList7, barriers: &[Texture]) {
+    if !barriers.is_empty() {
+        record(list7, &[], barriers);
+    }
+}
+
 pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Texture]) {
     if barriers.is_empty() {
         return;
@@ -1507,6 +1538,12 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
 
 fn record_buffers(list: &HostList, barriers: &[Buffer]) {
     record_buffers_on(&list.list7, barriers);
+}
+
+/// Flushes buffered title barriers (Beer RR guides, from larp-more-better
+/// v0.8.1, GPL-3.0-or-later; Vodka's own pending-barrier flush).
+pub(crate) fn flush(list: &HostList) {
+    list.flush_pending_barriers();
 }
 
 fn record_buffers_on(list: &ID3D12GraphicsCommandList7, barriers: &[Buffer]) {

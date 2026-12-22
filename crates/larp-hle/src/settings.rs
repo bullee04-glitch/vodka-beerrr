@@ -845,6 +845,28 @@ pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
         .is_none_or(|v| v >= 0.5)
 }
 
+/// Whether the title's settings apply is hooked, so the layer's settings
+/// floors reach the title. (Beer RR boot gate, `rrtitle`; Vodka's
+/// equivalent of LMB's `settings::applied`: [`hooked`] is only reached
+/// after the apply detour was placed.)
+pub fn applied() -> bool {
+    let guard = state();
+    guard.as_ref().is_some_and(|s| s.manager.is_some())
+}
+
+/// The upscaler this run starts with: the `upscaler` setting's value as
+/// [`larp_gpu::dlss::ask_upscaler`] receives it (the file's choice, or the
+/// environment pin). For Beer RR's boot backend gate (`rrtitle`).
+pub fn boot_upscaler() -> Option<u32> {
+    let guard = state();
+    let s = guard.as_ref()?;
+    s.opts
+        .iter()
+        .find(|o| matches!(o.def.target, Target::Upscaler))
+        .and_then(Opt::written)
+        .map(|v| v as u32)
+}
+
 /// The title's settings manager is hooked: its apply always, its update's
 /// condition if `live` (else every change waits for the next start).
 pub fn hooked(manager: &'static SettingsManager, live: bool) {

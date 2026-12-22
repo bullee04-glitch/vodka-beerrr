@@ -34,6 +34,14 @@
 use crate::dxbc::{Container, FourCC};
 use crate::ir::Reg;
 
+// Beer RR raw sites (ported from larp-more-better v0.8.1, GPL-3.0-or-later;
+// Beer lineage via Beer by Foxhound). The per-hash table feeds the
+// translation key (`rules_for`) and the lowering hooks consume them.
+#[path = "by_hash/rr_raw.rs"]
+pub(super) mod raw_sites;
+pub use raw_sites::{RR_RAW, RrRaw, rr_raw};
+pub(super) use raw_sites::with_rr_raw;
+
 /// A stretch of one program's code replaced by other code.
 pub(crate) struct Code {
     /// The key: the length in bytes and the FNV-1a (64-bit) of the program's GFX10 code as
@@ -1083,6 +1091,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     any |= feed_water_fallback(&mut f, h);
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
+    any |= raw_sites::feed_rr_raw(h, &mut f);
     // (tag 12) per-shader optimization profile (`PROFILES` / `LARP_SHADER_PROFILES`)
     let prof = opt_profile_of(h);
     if prof != OptProfile::Auto {
