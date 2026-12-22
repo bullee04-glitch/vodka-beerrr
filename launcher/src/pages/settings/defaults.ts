@@ -33,7 +33,8 @@ export function changedSettings(sections: Section[]): Set<string> {
       } else if (key === 'bindings' || key === 'shaderReplace') {
         // Required install paths have no factory value. Optional overrides do.
         if (state.config.paths[key]) changed.add(key)
-      } else if ((state.definitions.has(key) || Object.hasOwn(state.boot.defaultLaunch, key)) && isFieldModified(key)) {
+      } else if ((state.definitions.has(key) || Object.hasOwn(state.boot.defaultLaunch, key)) && isFieldModified(key)
+        && !(key === 'ray_reconstruction' && state.config.launch.beerRr)) {
         changed.add(key)
       }
     }

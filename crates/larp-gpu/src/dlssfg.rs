@@ -257,9 +257,6 @@ pub fn default_generator() -> Generator {
 /// layer's, no camera hook, no Streamline, no AMD runtime, given up after
 /// failures, ...).
 pub fn offered() -> Result<(Generator, u32), String> {
-    if crate::rrraw::beer_boot() {
-        return Err("Frame generation is disabled for Beer RR.".to_owned());
-    }
     let generator = chosen();
     offered_by(generator).map(|most| (generator, most)).map_err(|why| {
         if ASKED_GENERATOR.load(Relaxed) == 0 {
@@ -295,7 +292,7 @@ pub fn ask_generator(which: Option<u32>) {
 /// Multiplier (`2..=4`) requested via `settings.ini` when `frame_generator = xess`
 /// (`3`) and `frame_generation` is non-zero (`1..=3` generated frames), else `0`.
 pub(crate) fn asked_xess_multiplier() -> u32 {
-    if crate::rrraw::beer_boot() || ASKED_GENERATOR.load(Relaxed) != 3 {
+    if ASKED_GENERATOR.load(Relaxed) != 3 {
         return 0;
     }
     let generated = ASKED.load(Relaxed);
@@ -388,7 +385,7 @@ pub(crate) fn asked() -> u32 {
 /// Intel's swap chain (`crate::xefg`), taken at startup, and the layer's
 /// own generators never stand in for it.
 fn wanted() -> (Generator, u32) {
-    if crate::rrraw::beer_boot() || ASKED_GENERATOR.load(Relaxed) == 3 {
+    if ASKED_GENERATOR.load(Relaxed) == 3 {
         return (Generator::Fsr, 0);
     }
     let generator = chosen();
@@ -470,6 +467,56 @@ pub struct Camera {
 }
 
 static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
+
+// Adapted from larp-more-better v0.8.1 (GPL-3.0-or-later): the delayed Beer
+// evaluate must keep the title thread's inputs, including a missing camera.
+#[derive(Clone, Copy)]
+pub(crate) struct TitleFrameInputs {
+    camera: Option<Camera>,
+    consumed: crate::framewarp::ConsumedInput,
+    /// The app frame being recorded (`queue::presented() + 1` when the
+    /// dispatch was recorded). A deferred tail replays after later presents,
+    /// so it must not re-derive this from the live counter.
+    app_frame: u64,
+}
+
+thread_local! {
+    static REPLAYED_INPUTS: std::cell::Cell<Option<TitleFrameInputs>> = const { std::cell::Cell::new(None) };
+}
+
+impl TitleFrameInputs {
+    pub(crate) fn capture() -> Self {
+        Self {
+            camera: CAMERA_SOURCE.get().and_then(|read| read()),
+            consumed: crate::framewarp::snapshot_consumed(),
+            app_frame: crate::queue::presented() + 1,
+        }
+    }
+
+    pub(crate) fn replay<T>(self, run: impl FnOnce() -> T) -> T {
+        struct Restore(Option<TitleFrameInputs>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                REPLAYED_INPUTS.set(self.0);
+            }
+        }
+        let _restore = Restore(REPLAYED_INPUTS.replace(Some(self)));
+        run()
+    }
+
+    fn current() -> Self {
+        REPLAYED_INPUTS.get().unwrap_or_else(Self::capture)
+    }
+
+    fn consumed() -> crate::framewarp::ConsumedInput {
+        REPLAYED_INPUTS.get().map_or_else(crate::framewarp::snapshot_consumed, |inputs| inputs.consumed)
+    }
+
+    /// The app frame a replay belongs to; the live one outside a replay.
+    pub(crate) fn app_frame_now() -> u64 {
+        REPLAYED_INPUTS.get().map_or_else(|| crate::queue::presented() + 1, |inputs| inputs.app_frame)
+    }
+}
 
 /// Sets what reads the title's camera on the thread that records its
 /// upscaler dispatch. Without one no frame is generated.
@@ -864,6 +911,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     let nr_epoch = crate::dlss::nr::epoch();
     let serial = if nr_epoch == 0 { 0 } else { SERIAL.fetch_add(1, Relaxed) + 1 };
+    let frame = TitleFrameInputs::current();
     let inputs = Inputs {
         copies,
         render: d.render,
@@ -876,8 +924,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         depth_inverted: d.depth_inverted,
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
-        camera: CAMERA_SOURCE.get().and_then(|read| read()),
-        consumed: crate::framewarp::snapshot_consumed(),
+        camera: frame.camera,
+        consumed: frame.consumed,
         serial,
         nr_epoch,
     };
@@ -897,7 +945,7 @@ pub(crate) fn missed_upscale(title_list: Option<This>) {
 }
 
 fn missed_upscale_for(epoch: u64, title_list: Option<This>) {
-    let warp = crate::framewarp::active().then(|| (None, crate::framewarp::snapshot_consumed()));
+    let warp = crate::framewarp::active().then(|| (None, TitleFrameInputs::consumed()));
     pending_input(epoch, title_list, None, warp);
 }
 
@@ -1164,7 +1212,8 @@ pub(crate) fn perspective_lh(near: f64, far: f64, fov: f64, aspect: f64, inverte
 }
 
 pub(crate) fn camera_matrices(planes: [f32; 2], fov: f32, inverted: bool) -> Option<[[[f32; 4]; 4]; 2]> {
-    let view = View::of_parts(&CAMERA_SOURCE.get()?()?, planes, fov, inverted)?;
+    let camera = REPLAYED_INPUTS.get().map_or_else(|| CAMERA_SOURCE.get()?(), |frame| frame.camera)?;
+    let view = View::of_parts(&camera, planes, fov, inverted)?;
     Some([single(&view.from_world), single(&view.to_clip)])
 }
 
@@ -3178,6 +3227,26 @@ mod tests {
     }
 
     use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
+
+    #[test]
+    fn deferred_beer_replays_title_inputs_and_restores_the_worker() {
+        use super::{REPLAYED_INPUTS, TitleFrameInputs};
+
+        let mut consumed = crate::framewarp::ConsumedInput::default();
+        consumed.mouse_x = 42;
+        let title = TitleFrameInputs { camera: None, consumed, app_frame: 7 };
+        std::thread::spawn(move || {
+            assert!(REPLAYED_INPUTS.get().is_none());
+            title.replay(|| {
+                assert!(TitleFrameInputs::current().camera.is_none());
+                assert_eq!(TitleFrameInputs::consumed().mouse_x, 42);
+                let nested = TitleFrameInputs { consumed: Default::default(), ..title };
+                nested.replay(|| assert_eq!(TitleFrameInputs::consumed().mouse_x, 0));
+                assert_eq!(TitleFrameInputs::consumed().mouse_x, 42);
+            });
+            assert!(REPLAYED_INPUTS.get().is_none());
+        }).join().unwrap();
+    }
 
     #[test]
     fn resize_requires_both_owners_before_any_commit() {

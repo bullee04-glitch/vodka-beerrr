@@ -184,6 +184,9 @@ function profileEditBlocked(): boolean {
 
 function settingValue(key: string, source: 'effective' | 'saved' = 'effective'): string {
   const pins = state.config?.linux?.pins
+  // Beer RR fixes Ray Reconstruction on for the launch; a pin still wins.
+  if (source === 'effective' && key === 'ray_reconstruction' && state.config?.launch.beerRr
+      && !pins?.[key as keyof typeof pins]) return 'on'
   const value = pins?.[key as keyof typeof pins] ?? state.pendingSettingWrites[key] ?? state.values[key] ?? 'default'
   // Imported NVIDIA profiles use Auto (FSR) on known non-NVIDIA GPUs. Keep the INI intact for Undo and reset.
   if (source === 'effective' && key === 'frame_generator' && value === 'dlss' && !!state.hardware && !isNvidiaGpu()) return 'default'
@@ -310,6 +313,24 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   const fg = settingValue('frame_generation')
   const fgOff = fg === 'default' || fg === 'off'
   const gen = settingValue('frame_generator')
+
+  if (key === 'ray_reconstruction' && state.config.launch.beerRr) {
+    return { disabled: true, offHint: t('Beer RR keeps Ray Reconstruction on.') }
+  }
+  if (state.config.launch.beerRr && key === 'upscaler' && ['default', 'dlss'].includes(up)) {
+    return { disabled: true }
+  }
+  if (key === 'beerRr' && !state.config.launch.beerRr) {
+    if (state.boot?.platform?.runnerChoices?.length) {
+      return { disabled: true, offHint: t('Beer RR requires native Windows.') }
+    }
+    if (!isNvidiaGpu() || !/\bRTX\b/i.test(state.hardware?.gpu ?? '')) {
+      return { disabled: true, offHint: t('Beer RR requires a GeForce RTX card.') }
+    }
+    if (up !== 'default' && up !== 'dlss') {
+      return { disabled: true, offHint: t('Only when Upscaler is set to DLSS or Auto.') }
+    }
+  }
 
   if (key === 'frame_warp' || key === 'frame_warp_reach') {
     // A saved conflict can be switched off, but its reach cannot be adjusted.

@@ -4452,7 +4452,7 @@ fn buffer_srv_on(
     }
     let element = element_size(&desc);
     // SAFETY: a buffer view's union member.
-    let buffer = unsafe { &mut desc.Anonymous.Buffer };
+    let mut buffer = unsafe { desc.Anonymous.Buffer };
     // The host buffer the view is made on: the copy, or for a typed view
     // not on an element of it, a buffer of the same bytes on the element's
     // grid where the copy has one (`Shadow::on_element`: the fed heap, or
@@ -4463,6 +4463,21 @@ fn buffer_srv_on(
         if element == 0 || offset % element != 0 {
             let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
             let Some((grid, at, bytes)) = grid else {
+                // Not on the host copy's element grid: the title's exact
+                // starting byte may still make a valid view (as LMB does).
+                if let Some(host) = host() {
+                    let mut exact = desc;
+                    exact.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    if crate::byteviews::try_srv_at(
+                        &host.device, &shadow.buffer, &exact, element, offset, shadow.host_shape().0, at,
+                    ) {
+                        static RECOVERED: std::sync::Once = std::sync::Once::new();
+                        RECOVERED.call_once(|| {
+                            tracing::info!(offset, element, "buffer view: restored using its exact byte offset")
+                        });
+                        return Some((None, 0, srv_desc_shape(Some(&exact), None)));
+                    }
+                }
                 once!(
                     offset,
                     element,
@@ -4496,6 +4511,7 @@ fn buffer_srv_on(
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+    desc.Anonymous.Buffer = buffer;
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width, false) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);

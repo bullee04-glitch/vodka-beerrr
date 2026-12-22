@@ -94,6 +94,7 @@ export function consoleProfileEdit(id: string): GraphicsPreset {
     ray_reconstruction: nvidia ? 'on' : 'default',
     reflex: nvidia ? 'boost' : 'default',
   }
+  if (state.config.launch.beerRr) delete settings.ray_reconstruction
   if (!pro) {
     for (const [key, value] of Object.entries(settings)) {
       if (settingValue(key) !== value) delete settings[key]
@@ -105,7 +106,9 @@ export function consoleProfileEdit(id: string): GraphicsPreset {
 
 export function presetOverrides() {
   const pins = state.config.linux?.pins
-  return (['upscaler', 'upscaler_mode', 'frame_generation'] as const).filter(key => pins?.[key])
+  const overrides: string[] = (['upscaler', 'upscaler_mode', 'frame_generation'] as const).filter(key => pins?.[key])
+  if (state.config.launch.beerRr) overrides.push('upscaler', 'ray_reconstruction')
+  return overrides
 }
 
 export function smartFrameGeneration(enabled = true): GraphicsPreset {

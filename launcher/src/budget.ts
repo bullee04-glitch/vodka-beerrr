@@ -43,8 +43,9 @@ function signatureFields(hw: Hardware | undefined, launch: LaunchOptions, v: Val
     console: launch.console, resolution: outputSize(launch.console, launch.resolution, hw, launch.ultrawide),
     dlssPreset: launch.dlssPreset, dlssInt8: launch.dlssInt8,
     streamBudget: launch.streamBudget ?? 0, cardBudget: launch.cardBudget ?? 0, keptMipsMb: launch.keptMipsMb ?? 0,
-    upscaler: v.upscaler ?? 'default', upscalerMode: v.upscaler_mode ?? 'default', scalingMode: v.scaling_mode ?? 'default',
-    rayReconstruction: v.ray_reconstruction ?? 'default', frameGeneration: v.frame_generation ?? 'default',
+    upscaler: launch.beerRr ? 'dlss' : v.upscaler ?? 'default', upscalerMode: v.upscaler_mode ?? 'default', scalingMode: v.scaling_mode ?? 'default',
+    rayReconstruction: launch.beerRr ? 'on' : v.ray_reconstruction ?? 'default',
+    frameGeneration: v.frame_generation ?? 'default',
     frameGenerator: v.frame_generator ?? 'default', textureDetail: v.texture_detail ?? 'default',
     frameWarp: v.frame_warp ?? 'default', neuralRendering: v.neural_rendering ?? 'default',
     neuralRenderingScale: v.neural_rendering_scale ?? 'default',
@@ -199,6 +200,7 @@ export function evaluateConfigFit(hw: Hardware | undefined, config: Config, sett
     if (current.verdict === 'fits') break
     if (current.verdict !== 'over' && key !== 'dlssInt8' && key !== 'dlssPreset') continue
     if (!current.flagged_controls.includes(key) || Object.hasOwn(config.linux?.pins ?? {}, key)) continue
+    if (key === 'ray_reconstruction' && launch.beerRr) continue
     if (key === 'texture_detail' && values[key] === value) continue
     if (isLaunchTrim(key)) launch[key] = value
     else values[key] = value

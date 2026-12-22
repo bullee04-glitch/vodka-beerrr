@@ -509,6 +509,49 @@ fn play_and_the_keybinds_tab_use_the_same_default_bindings_file() {
 }
 
 #[test]
+fn beer_rr_locks_ray_reconstruction_for_play_without_rewriting_settings() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut config = shader_config(root);
+    let saved = Values::from([
+        ("upscaler".into(), "dlss".into()),
+        ("ray_reconstruction".into(), "off".into()),
+        ("frame_generation".into(), "2x".into()),
+    ]);
+    settings::save(&config.paths.data_dir, &saved).unwrap();
+    let play = |config: &Config| prepare_command(config, root, Kind::Play);
+    assert!(!config.launch.beer_rr);
+    assert!(child_env(&play(&config).unwrap(), "LARP_RR").is_none());
+
+    config.launch.beer_rr = true;
+    let child = play(&config).unwrap();
+    for (key, value) in [
+        ("LARP_RR", "1"),
+        ("LARP_RR_RAW", "1"),
+        ("LARP_RR_RAW_READY", "1"),
+        ("LARP_RR_RAW_TITLE", "beer"),
+        ("LARP_UPSCALER", "dlss"),
+    ] {
+        assert_eq!(child_env(&child, key), Some(std::ffi::OsStr::new(value)));
+    }
+    assert!(child_env(&child, "LARP_FRAME_GENERATION").is_none());
+    assert_eq!(settings::load(&config.paths.data_dir).unwrap()["ray_reconstruction"], "off");
+    assert_eq!(settings::load(&config.paths.data_dir).unwrap()["frame_generation"], "2x");
+    let shaders = prepare_command(&config, root, Kind::Shaders).unwrap();
+    assert!(child_env(&shaders, "LARP_RR_RAW_READY").is_none());
+
+    let mut incompatible = saved;
+    incompatible.insert("upscaler".into(), "fsr".into());
+    settings::save(&config.paths.data_dir, &incompatible).unwrap();
+    assert!(play(&config).unwrap_err().to_string().contains("Upscaler"));
+
+    config.launch.beer_rr = false;
+    let child = play(&config).unwrap();
+    assert!(child_env(&child, "LARP_RR").is_none());
+    assert!(child_env(&child, "LARP_RR_RAW_READY").is_none());
+}
+
+#[test]
 fn play_sets_dlss_int8_environment_only_when_enabled() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("launcher");
@@ -833,7 +876,16 @@ fn mfg_unlocker_auto_resolves_and_requires_streamline() {
 }
 
 /// These overrides pass through unless the user explicitly selects a mode.
-const OPTIONAL_OVERRIDES: &[&str] = &["LARP_D3D12_DRED", "LARP_DUALSENSE", "LARP_DS_SDL"];
+const OPTIONAL_OVERRIDES: &[&str] = &[
+    "LARP_D3D12_DRED",
+    "LARP_DUALSENSE",
+    "LARP_DS_SDL",
+    // The existing Beer RR diagnostic launch scripts can still ask for raw
+    // reflections when the profile's toggle is off.
+    "LARP_RR_RAW",
+    "LARP_RR_RAW_READY",
+    "LARP_RR_RAW_TITLE",
+];
 
 /// Every `"LARP_*"` key literal in `prepare_command`'s source, so a key added there later
 /// without adding it to [`MANAGED_LARP_ENV_KEYS`] fails this test.

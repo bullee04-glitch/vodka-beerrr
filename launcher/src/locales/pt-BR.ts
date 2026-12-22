@@ -1,4 +1,9 @@
 export default {
+  "Beer RR": "Beer RR",
+  "Experimental raw reflections for DLSS Ray Reconstruction. Applies the next time you start the game.": "Reflexos brutos experimentais para o DLSS Ray Reconstruction. A mudança vale na próxima vez que você iniciar o jogo.",
+  "Beer RR keeps Ray Reconstruction on.": "O Beer RR mantém a reconstrução de raios ativada.",
+  "Beer RR requires native Windows.": "O Beer RR exige execução direta no Windows.",
+  "Beer RR requires a GeForce RTX card.": "O Beer RR exige uma placa GeForce RTX.",
   "shader-replace uses 9-bit tiles (build {0}). The selected vodka.exe is {1}. Mixing formats causes horizontal shadow striping and broken lighting. Use both from the same release.": "shader-replace usa blocos de 9 bits (build {0}). O vodka.exe selecionado é {1}. Misturar formatos causa faixas horizontais nas sombras e falhas de iluminação. Use ambos da mesma versão.",
   "shader-replace uses 9-bit tiles (build {0}). This custom/dev vodka.exe has no matching stamp. Builds based on v0.8.1 or older cause horizontal shadow striping. If lighting looks wrong, restore the official vodka.exe from this release.": "shader-replace usa blocos de 9 bits (build {0}). Este vodka.exe personalizado não tem identificação correspondente. Builds baseadas na v0.8.1 ou anteriores causam faixas horizontais nas sombras. Se houver falhas de iluminação, restaure o vodka.exe oficial desta versão.",
   "Incompatible lighting-tile shaders: pre-v0.9.0 shaders use an 8-bit tile layout. This v0.9.0+ vodka.exe uses a 9-bit wide-tile layout. Mixing them causes horizontal shadow striping and broken lighting. Restore vodka.exe and shader-replace/ together from the same complete VODKA release.": "Os blocos de 8 bits dos shaders anteriores à v0.9.0 são incompatíveis com os de 9 bits deste vodka.exe. Isso causa faixas horizontais nas sombras e falhas de iluminação. Restaure vodka.exe e shader-replace/ do mesmo pacote completo do VODKA.",

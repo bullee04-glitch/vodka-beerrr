@@ -909,6 +909,8 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         rollback: version.is_some(),
     };
     let install_dir = target.root()?;
+    let keep_beer_rr = base.join(install::KEEP_BEER_RR).try_exists()?
+        || install_dir.join(install::KEEP_BEER_RR).try_exists()?;
 
     let client = http_client(Duration::from_secs(300))?;
     let download = |info: &UpdateInfo| -> Result<(install::Package, BTreeSet<PathBuf>)> {
@@ -918,6 +920,9 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         Ok((install::unpack(archive, version)?, shaders))
     };
     let (info, (package, shaders)) = download_with_fallback(info, download)?;
+    if keep_beer_rr {
+        package.require_beer_rr()?;
+    }
 
     let transaction = begin_file_transaction()?;
     emit_progress(

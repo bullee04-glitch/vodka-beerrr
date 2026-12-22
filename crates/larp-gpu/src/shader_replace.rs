@@ -488,6 +488,11 @@ impl Replacements {
     /// must agree. A missing or refused sidecar never falls back to -O3.
     fn active(&self, key: ReplacementKey, use_od: bool) -> Option<&File> {
         let base = self.files.get(&key)?;
+        // Beer needs sibling pipelines for these title shaders. Keep the
+        // installed replacements on disk so they still work with Beer off.
+        if key.1 == "compute" && larp_shader::emit::rr_raw(key.0.0) && crate::rrraw::beer_boot() {
+            return None;
+        }
         if base.uses_promoted_bindings() && !larp_shader::emit::promote_bindings_enabled() {
             return None;
         }

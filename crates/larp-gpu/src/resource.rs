@@ -1370,6 +1370,10 @@ struct Layouts {
 
 impl Layouts {
     fn state(&mut self, shape: [u32; 3], sub: [u32; 6], layout: u32) {
+        // A discarded range states no layout; keep the last defined one.
+        if layout == crate::barriers::LAYOUT_KEEP {
+            return;
+        }
         let [mips, slices, planes] = shape;
         if sub[1] == 0 && sub[0] == u32::MAX {
             self.all = layout;

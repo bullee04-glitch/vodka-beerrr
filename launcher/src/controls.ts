@@ -276,6 +276,12 @@ export const launchFields: LaunchFieldMeta[] = [
     choices: [['default', 'Auto'], ...pairChoices('M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A')],
   },
   {
+    key: 'beerRr',
+    label: 'Beer RR',
+    description: 'Experimental raw reflections for DLSS Ray Reconstruction. Applies the next time you start the game.',
+    control: 'toggle',
+  },
+  {
     key: 'dlssInt8',
     label: 'DLSS INT8 Acceleration (RTX 20/30)',
     description: 'Speeds up DLSS on RTX 20/30 and provides DLSS Frame Generation directly without MFG Unlocker.',

@@ -2584,13 +2584,6 @@ fn publish_surfaces(recording: &Recording, sequence: u64) {
     }
 }
 
-fn finish_rr_prefix(slots: &[Option<Arc<Recording>>], sequence: u64) {
-    for producer in slots.iter().flatten() {
-        producer.wait(true);
-        publish_surfaces(producer, sequence);
-    }
-}
-
 fn overlay_rr_prefix_layouts(back: This, layouts: &mut surfaces::PrefixLayouts) {
     for host in super::host_lists_of(back) {
         host.raw_surface_prefix_layouts(layouts);
@@ -3690,6 +3683,11 @@ impl crate::queue::ThinBatch<'_> {
     /// gives holds its recordings until it is dropped, which is to be after
     /// their lists are taken ([`Placing`]).
     pub(crate) fn defer(lists: &[This], order: &Order) -> Option<Box<dyn crate::queue::Translation>> {
+        // A deferred RR tail is released only by the synchronous drain
+        // (submitted_prefix). A detached translation would strand it.
+        if lists.iter().any(|&l| !l.is_null() && is_front(l) && locked_front(l).deferred_rr) {
+            return None;
+        }
         if LIVE_WORKERS.load(Acquire) == 0 || !deferrable(lists) {
             return None;
         }
@@ -3736,13 +3734,9 @@ fn submitted_prefix(lists: &[This], graphics: bool, send: Option<impl FnOnce(&[T
     // Beer RR: a deferred tail runs only after the lists before it are
     // submitted, its producer's guide captures published and the prefix
     // layouts of the earlier lists collected (larp-more-better v0.8.1,
-    // GPL-3.0-or-later).
-    let mut rr_tails = Vec::new();
-    for (index, &l) in lists.iter().enumerate() {
-        if is_front(l) && locked_front(l).deferred_rr {
-            rr_tails.push((index, l));
-        }
-    }
+    // GPL-3.0-or-later). The slot indices were taken while closing, so a
+    // front without a recording cannot shift them.
+    let rr_tails = std::mem::take(&mut batch.rr_tails);
     let mut published = 0;
     for (index, title_list) in rr_tails {
         if graphics {
@@ -3757,7 +3751,7 @@ fn submitted_prefix(lists: &[This], graphics: bool, send: Option<impl FnOnce(&[T
                 let mut layouts = surfaces::prefix_views(key);
                 if !layouts.is_empty() {
                     for (i, slot) in batch.slots[..index].iter().enumerate() {
-                        let back = slot.as_ref().map_or(lists[i], |recording| recording.back());
+                        let back = slot.as_ref().map_or(batch.slots_origin[i], |recording| recording.back());
                         if !back.is_null() {
                             overlay_rr_prefix_layouts(back, &mut layouts);
                         }
@@ -3941,6 +3935,11 @@ fn enqueue_under(
 struct Batch {
     out: Vec<This>,
     slots: Vec<Option<Arc<Recording>>>,
+    /// The title list each `slots` entry was closed from (fronts without a
+    /// recording have no slot, so positions cannot be taken from the input).
+    slots_origin: Vec<This>,
+    /// Slot index and title list of each deferred RR tail, in submission order.
+    rr_tails: Vec<(usize, This)>,
     pending: Vec<Arc<Recording>>,
     priority: Option<Submission>,
     placed: Placed,
@@ -4011,10 +4010,13 @@ impl Batch {
             }
         }
         let premarked = priority.is_some();
+        let mut slots_origin = Vec::with_capacity(lists.len());
+        let mut rr_tails = Vec::new();
         for &l in lists {
             if !is_front(l) {
                 out.push(l);
                 slots.push(None);
+                slots_origin.push(l);
                 continue;
             }
             let mut front = locked_front(l);
@@ -4025,12 +4027,16 @@ impl Batch {
             }
             front.close();
             front.submitted = true;
+            if front.deferred_rr {
+                rr_tails.push((slots.len(), l));
+            }
             if let Some(recording) = front.recording.clone() {
                 if !recording.done() {
                     pending.push(recording.clone());
                 }
                 out.push(std::ptr::null());
                 slots.push(Some(recording));
+                slots_origin.push(l);
             }
         }
         // A single list skips the pre-mark pass. Recount for the newly
@@ -4050,7 +4056,7 @@ impl Batch {
             (0, Placed::apart())
         };
         let closed_us = if trace_us() != 0 { began.elapsed().as_micros() as u64 } else { 0 };
-        Batch { out, slots, pending, priority, placed, placer, lists: lists.len(), began, closed_us }
+        Batch { out, slots, slots_origin, rr_tails, pending, priority, placed, placer, lists: lists.len(), began, closed_us }
     }
 
     /// Places the recordings of a submission that no thread has begun
@@ -4217,7 +4223,7 @@ impl Batch {
     /// thread may translate queued lists itself. That needs a stack a pipeline
     /// can be made on (`crate::pipeline::worker_builder`).
     fn finish(&mut self, mut send: Option<impl FnOnce(&[This])>, steal: bool) -> Vec<This> {
-        let Batch { out, slots, pending, priority, placed, placer: _, lists, began, closed_us } = self;
+        let Batch { out, slots, slots_origin: _, rr_tails: _, pending, priority, placed, placer: _, lists, began, closed_us } = self;
         let (lists, began, closed_us) = (*lists, *began, *closed_us);
         let mut out = std::mem::take(out);
         let thin_t0 = if steal { began } else { std::time::Instant::now() };
@@ -10518,6 +10524,8 @@ mod carrier_tests {
         let mut batch = Batch {
             out: vec![NULL; 2],
             slots: second.clone(),
+            slots_origin: vec![NULL; 2],
+            rr_tails: Vec::new(),
             pending: Vec::new(),
             priority: None,
             placed: repeat,
@@ -10654,6 +10662,8 @@ mod carrier_tests {
         let mut batch = Batch {
             out: vec![NULL],
             slots: first.clone(),
+            slots_origin: vec![NULL],
+            rr_tails: Vec::new(),
             pending: Vec::new(),
             priority: None,
             placed,
@@ -10706,6 +10716,8 @@ mod carrier_tests {
         let mut batch = Batch {
             out: vec![NULL; 3],
             slots: slots_of(&recs),
+            slots_origin: vec![NULL; 3],
+            rr_tails: Vec::new(),
             pending: vec![recs[1].clone()],
             priority: None,
             placed: Placed { on: true, follows: vec![false; 3], waits: vec![(2, 1)], ..Placed::apart() },

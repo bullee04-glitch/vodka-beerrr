@@ -689,17 +689,6 @@ fn ready_flag(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
-fn frame_generation_off() -> bool {
-    use larp_gpu::dlssfg;
-    // status() is empty only when no generation was requested. The XeSS
-    // environment override can select a swap chain before its first present.
-    dlssfg::status().is_empty()
-        && dlssfg::running().is_none()
-        && dlssfg::generated_each() == 0
-        && !dlssfg::xess_presents()
-        && std::env::var_os("LARP_XESS_FG").is_none_or(|v| v.is_empty() || v == "0")
-}
-
 /// # Safety
 /// `boot` must be from this boot's original mapping, still loaded, before
 /// any title thread starts. An error must prevent the title from starting.
@@ -740,9 +729,6 @@ pub unsafe fn arm_at_boot(
             || {
                 if !rr_at_start {
                     return Err("rr_not_hooked");
-                }
-                if !frame_generation_off() {
-                    return Err("frame_generation_on");
                 }
                 if !larp_gpu::rrraw::preparing() || larp_gpu::rrraw::armed() {
                     return Err("host_not_preparing");

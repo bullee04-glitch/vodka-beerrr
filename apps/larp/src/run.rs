@@ -383,6 +383,9 @@ pub fn run(
     // host gates pass (otherwise a dry run that logs its masks).
     // SAFETY: the image is this boot's mapped image, before the title runs.
     unsafe { larp_hle::rrtitle::arm_at_boot(rr_boot, rr_at_start, || Ok(())) }.map_err(anyhow::Error::msg)?;
+    if larp_gpu::rrraw::beer_boot() {
+        tracing::info!("VODKA-BEER-RR-CORE:1; Beer RR permits Frame Generation");
+    }
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     // SAFETY: this image is mapped for the original hash, before any title thread starts.

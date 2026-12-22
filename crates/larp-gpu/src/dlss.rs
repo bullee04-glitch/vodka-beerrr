@@ -404,9 +404,17 @@ fn dlss_mip_scale(selected: u64, measured: Option<f32>) -> Option<f32> {
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
-    SIZES.store(0, Relaxed);
+    // Beer keeps the last known size across a reset (as larp-more-better
+    // v0.8.1 does): its raw chain of the first frame after a reset runs before
+    // the next upscaler dispatch could name the size again.
+    if !crate::rrraw::state::boot_mode() {
+        SIZES.store(0, Relaxed);
+    }
     crate::slotfree::frame_reset();
     crate::rr::reset_guides(None);
+    if crate::rrraw::state::boot_mode() {
+        crate::rrraw::state::reset_boot_generation();
+    }
     let asked = asked_for();
     let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
     crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
@@ -1105,6 +1113,8 @@ struct Context {
     dispatches: AtomicU64,
     // Publish the output and both clocks as a single snapshot.
     last_rr: Mutex<Option<RrPicture>>,
+    /// When the last evaluate was recorded, for the pause reset.
+    last_dispatch_us: AtomicU64,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
     /// Made for XeSS: the runtime's side ([`crate::xess`]).
@@ -1343,6 +1353,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         rr_feature: Mutex::default(),
         dispatches: AtomicU64::new(0),
         last_rr: Mutex::new(None),
+        last_dispatch_us: AtomicU64::new(0),
         fsr,
         xess,
     };
@@ -1428,8 +1439,10 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            // As FSR: 8 times the ratio of pixel areas; 16 phases at least,
+            // 32 while RR runs (as larp-more-better v0.8.1 does).
+            let area = 8.0f32 * (display as f32 / render as f32).powf(2.0);
+            let count = (area.ceil() as i32).max(if crate::rr::asked() { 32 } else { 16 });
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -1536,7 +1549,9 @@ fn make_feature(
     if ctx.flags & FFX_DEPTH_INVERTED != 0 {
         flags |= DLSS_DEPTH_INVERTED;
     }
-    if auto_exposure {
+    if auto_exposure && packed.is_none() {
+        // Ray Reconstruction has its own exposure contract (larp-more-better
+        // v0.8.1 never sets auto exposure on the RR feature).
         flags |= DLSS_AUTO_EXPOSURE;
     }
     map.set_u32(c"CreationNodeMask", 1);
@@ -1754,7 +1769,10 @@ fn rr_hold_frames() -> u32 {
         std::env::var("LARP_RR_HOLD_FRAMES")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(8)
+            // LMB evaluates every dispatch. Holding the last picture across a
+            // miss is Vodka's own smoothing and reads as blur in motion, so
+            // Beer RR keeps LMB's behaviour unless asked otherwise.
+            .unwrap_or(if crate::rrraw::beer_boot() { 0 } else { 8 })
             .min(60)
     })
 }
@@ -2229,18 +2247,38 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             std::sync::Arc::from_raw(ctx)
         };
         let description = unsafe { desc.cast::<[u8; 0x1b0]>().read_unaligned() };
-        let resources = [0x18, 0x48, 0x78, 0xA8, 0x138, MASK_OFFSET]
+        let resources = [0x18, 0x48, 0x78, 0xA8, 0x138, MASK_OFFSET, TRANSPARENCY_OFFSET]
             .map(|offset| read::<usize>(desc, offset) as This);
+        let frame_inputs = crate::dlssfg::TitleFrameInputs::capture();
         let accepted = crate::list::defer_rr_evaluate(title_list, &resources, move |back| {
             crate::list::with_state(back, |list, _| list.hold(Box::new(owned.clone())));
-            let result = dispatch_recorded(&owned, description.as_ptr(), back);
-            if result != FFX_OK {
-                crate::host::fail(format_args!("deferred Beer RR evaluation failed ({result})"));
+            let result = frame_inputs.replay(|| dispatch_recorded(&owned, description.as_ptr(), back));
+            static MISSES: AtomicU32 = AtomicU32::new(0);
+            if result == FFX_OK {
+                MISSES.store(0, Relaxed);
+            } else {
+                // A brief NGX miss holds the last picture on purpose
+                // (larp-more-better v0.8.1 keeps rendering through it).
+                // Ending the run here turns a one-frame hiccup into a crash.
+                let misses = MISSES.fetch_add(1, Relaxed) + 1;
+                if misses <= 5 || misses.is_multiple_of(100) {
+                    tracing::warn!(misses, result, "Beer RR: the deferred evaluate missed; the last picture is held");
+                }
             }
         });
         return if accepted { FFX_OK } else { FFX_PARAMETER };
     }
     dispatch_recorded(ctx, desc, title_list)
+}
+
+const PAUSE_US: u64 = 1_000_000;
+
+/// True when more than a second passed since the last dispatch, keeping
+/// `last` at the current time either way.
+fn pause(last: &AtomicU64, now_us: u64) -> bool {
+    let now_us = now_us.max(1);
+    let before = last.swap(now_us, Relaxed);
+    before != 0 && now_us.saturating_sub(before) > PAUSE_US
 }
 
 /// The recording of one upscaler dispatch (the raw Beer RR path may replay it
@@ -2410,7 +2448,8 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
         .filter(|frame| frame.token.knobs.guides)
         .and_then(|_| crate::rrraw::guides::surfaces::capture_key());
     let raw_route = boot_raw.is_some() || raw_eval.raw;
-    let reset = reset || raw_eval.reset || raw_reset;
+    // A long gap (menu, loading) restarts RR history (larp-more-better v0.8.1).
+    let reset = reset || raw_eval.reset || raw_reset || pause(&ctx.last_dispatch_us, crate::host::now_us());
     let mut rr_ran = false;
     let mut rr_hit = false;
     let mut evaluated_reset = None;
@@ -2418,7 +2457,9 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed) + 1;
     if reset {
-        crate::rr::gbuffer::camera_cut(crate::queue::presented() + 1);
+        // The dispatch's frame, not the live one: a deferred evaluate replays
+        // after later presents.
+        crate::rr::gbuffer::camera_cut(crate::dlssfg::TitleFrameInputs::app_frame_now());
     }
     crate::list::with_state(title_list, |list, state| {
         ran = true;
@@ -2472,10 +2513,12 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
             r.as_raw()
         });
 
-        let combine = crate::rr::ready() && combine_rr_masks();
+        let combine = boot_raw.is_none() && crate::rr::ready() && combine_rr_masks();
+        // The raw path still wants LMB's combined bias mask for NGX.
+        let want_masks = combine || (boot_raw.is_some() && combine_rr_masks());
         let transparency = resource(TRANSPARENCY_OFFSET);
         // A repeated resource already has the reactive input's transition.
-        let state_glass = (combine && transparency != title_mask && !transparency.is_null()
+        let state_glass = (want_masks && transparency != title_mask && !transparency.is_null()
             && crate::resource::host_side(transparency).is_some())
             .then(|| read::<u32>(desc, TRANSPARENCY_STATE));
         let glass_alias = state_glass.and_then(|_| crate::resource::alias_of(transparency));
@@ -2491,16 +2534,82 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
             Some((texture.clone(), format))
         });
         let combining = masks.is_some();
-        let guides = with_rr_masks(masks.unwrap_or_default(), || {
-            crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), depth_res.as_ref())
+        // The raw path runs only the mask part of the conversion, keeping
+        // LMB's combined bias mask (reactive + transparency + firefly).
+        let combined = if boot_raw.is_some() && want_masks {
+            masks.clone().and_then(|masks| crate::rr::record_mask_only(list, render, color_res.as_ref(), masks))
+        } else {
+            None
+        };
+        let scene_depth = depth_res.as_ref();
+        let trace_camera = boot_raw.and_then(|frame| {
+            scene_depth.and_then(|depth| crate::rrraw::boot_trace_camera(frame, depth, render, title_jitter))
         });
+        let raw_matrices = boot_raw.and_then(|_| {
+            // As LMB: a trace camera that cannot give matrices falls back to
+            // the title camera so RR still runs.
+            trace_camera
+                .and_then(|camera| raw_trace_camera_matrices(camera, render, planes, fov, depth_inverted))
+                .or_else(|| crate::dlssfg::camera_matrices(planes, fov, depth_inverted))
+        });
+        let guides = if let Some(frame) = boot_raw {
+            // Beer RR reads the raw guide decoder rather than Vodka's stock
+            // conversion, whose hit texture belongs to the title's resolve.
+            let decoded = match (scene_depth, raw_matrices.as_ref()) {
+                (Some(depth), Some(matrices)) => crate::rr::decode_raw(list, render, depth, planes, depth_inverted, matrices),
+                (Some(_), None) => Err("no camera matrices for the raw decoder"),
+                (None, _) => Err("the raw evaluate has no scene depth"),
+            };
+            decoded.map_err(|why| {
+                crate::rrraw::state::boot_refused(frame, why);
+                static SAID: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+                let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+                if !said.contains(&why) {
+                    said.push(why);
+                    tracing::warn!(why, "Beer RR: the raw guide decoder refused; DLSS SR upscales this frame (said once per reason)");
+                }
+            }).ok()
+        } else {
+            with_rr_masks(masks.unwrap_or_default(), || {
+                crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), scene_depth)
+            })
+        };
         // Only the conversion reads the transparency texture. SR retains
         // the original reactive input even if RR creation or evaluation fails.
         drop(restore_glass);
-        // Beer RR: the raw hit/surface chain is re-ported after the 0.9 merge.
-        let raw_failed = false;
-        let raw_matrices: Option<[[[f32; 4]; 4]; 2]> = None;
         if let Some(guides) = guides {
+            let mut raw_failed = false;
+            if raw_route {
+                let targets = || {
+                    Some(crate::rrraw::guides::Targets {
+                        specular: &guides.specular,
+                        normals: &guides.normals,
+                        hit: guides.hit.as_ref()?,
+                    })
+                };
+                if let Some(frame) = boot_raw {
+                    let recorded = (|| {
+                        let depth = scene_depth.ok_or("the raw evaluate has no scene depth")?;
+                        let camera = trace_camera
+                            .or_else(|| raw_matrices.map(crate::rrraw::hit::Camera::from_lh))
+                            .ok_or("no trace camera for the raw evaluate")?;
+                        let targets = targets().ok_or("no hit distance target for the raw evaluate")?;
+                        let trace = crate::rrraw::boot_hit_trace(frame, depth, render, camera)?;
+                        crate::rrraw::record_surface_chain(
+                            list, &trace, depth, &guides.albedo, targets, title_jitter, frame.token, surface_key,
+                        )
+                    })();
+                    rr_hit = recorded.is_ok();
+                    if let Err(why) = recorded {
+                        crate::rrraw::state::boot_refused(frame, why);
+                        state.after_foreign(list);
+                        raw_failed = true;
+                        tracing::warn!(why, "Beer RR: the raw surface chain refused; DLSS SR upscales this frame");
+                    }
+                } else if let Some(targets) = targets() {
+                    rr_hit = crate::rrraw::guide_hit(list, scene_depth, &guides.albedo, targets, render, title_jitter);
+                }
+            }
             let request = FeatureRequest { packed: Some(guides.packed), ..request };
             let (feature, made) = if raw_failed {
                 (None, false)
@@ -2516,7 +2625,11 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                     .or_else(|| view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted));
                 let rr_reset = reset || crate::rr::switching(true);
                 let generated = guides.reactive.as_ref().map(Interface::as_raw);
-                let title = if combining { generated.or(reactive) } else { reactive };
+                let title = match combined.as_ref() {
+                    Some(mask) => Some(mask.as_raw()),
+                    None if combining => generated.or(reactive),
+                    None => reactive,
+                };
                 let rr_reactive = bias_mask::for_dispatch(true, title, generated);
                 let result = {
                     let _held = lock();
@@ -2550,7 +2663,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                 if evaluated_reset.is_some() {
                     *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner()) = Some(RrPicture {
                         dispatch,
-                        last_rr_present: crate::queue::presented(),
+                        last_rr_present: crate::dlssfg::TitleFrameInputs::app_frame_now(),
                         output: out as usize,
                     });
                     let keep = keep_sr_with_rr();
@@ -2591,7 +2704,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
             let last_rr = *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(last) = last_rr {
                 let sr_resident = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).feature.is_some();
-                let present = crate::queue::presented();
+                let present = crate::dlssfg::TitleFrameInputs::app_frame_now();
                 if last.can_hold(u64::from(rr_hold_frames()), dispatch, present, out as usize, crate::rr::ready(), sr_resident) {
                     let held = RR_HELD.fetch_add(1, Relaxed) + 1;
                     if held <= 5 || held.is_multiple_of(100) {
@@ -3501,6 +3614,45 @@ mod tests {
                 assert_eq!(perf_quality(width as f32 / output as f32), expected, "{output} at {scale}");
             }
         }
+    }
+
+    thread_local! {
+        static RAW_REPORTS: std::cell::RefCell<Vec<Option<bool>>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn record_raw_report(reconstructed: Option<bool>) -> bool {
+        RAW_REPORTS.with(|reports| reports.borrow_mut().push(reconstructed));
+        reconstructed == Some(true)
+    }
+
+    fn raw_reports() -> Vec<Option<bool>> {
+        RAW_REPORTS.with(|reports| std::mem::take(&mut *reports.borrow_mut()))
+    }
+
+    #[test]
+    fn rr_raw_evaluate_that_leaves_by_any_exit_reports_exactly_once() {
+        let early_return = || {
+            let _exit = super::RawExit::new(true, record_raw_report);
+        };
+        early_return();
+        assert_eq!(raw_reports(), [None], "an exit that never reached the evaluate reports that nothing ran");
+
+        let mut exit = super::RawExit::new(true, record_raw_report);
+        assert!(exit.report(Some(true)));
+        drop(exit);
+        assert_eq!(raw_reports(), [Some(true)], "a reported evaluate is not reported again on the way out");
+
+        let mut refused = super::RawExit::new(true, record_raw_report);
+        assert!(!refused.report(Some(false)));
+        drop(refused);
+        assert_eq!(raw_reports(), [Some(false)]);
+
+        drop(super::RawExit::new(false, record_raw_report));
+        assert_eq!(raw_reports(), [], "the control: an evaluate that owes no report sends none");
+        let mut stock = super::RawExit::new(false, record_raw_report);
+        stock.report(Some(true));
+        drop(stock);
+        assert_eq!(raw_reports(), [Some(true)], "its own result still goes through the one report call");
     }
 
     #[test]

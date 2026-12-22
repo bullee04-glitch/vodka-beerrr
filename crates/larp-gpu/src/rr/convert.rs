@@ -147,12 +147,47 @@ void scene(uint3 id) {
             float3 c = color_in[id.xy].rgb;
             float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
             float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
-            bias = saturate((luma - 4.0) / 12.0) * 0.85;
+            bias = 0.0;
+            if (luma > 4.0) {
+                // Local 3x3 spatial-contrast guard (larp-more-better v0.8.1):
+                // flat sunlit surfaces stay at 0 while isolated glints keep
+                // their full reactive protection.
+                uint cw, ch;
+                color_in.GetDimensions(cw, ch);
+                int2 centre = int2(id.xy);
+                int2 most = int2(min(cw, width), min(ch, height)) - 1;
+                float neighbour_sum = 0.0;
+                uint neighbour_count = 0u;
+                [unroll] for (int dy = -1; dy <= 1; ++dy) {
+                    [unroll] for (int dx = -1; dx <= 1; ++dx) {
+                        if (dx == 0 && dy == 0) continue;
+                        int2 q = centre + int2(dx, dy);
+                        if (q.x < 0 || q.y < 0 || q.x > most.x || q.y > most.y) continue;
+                        float3 n = color_in.Load(int3(q, 0)).rgb;
+                        float3 ns = all(isfinite(n)) ? max(n, 0.0) : float3(0.0, 0.0, 0.0);
+                        neighbour_sum += dot(ns, float3(0.2126, 0.7152, 0.0722));
+                        neighbour_count += 1u;
+                    }
+                }
+                if (neighbour_count > 0u) {
+                    float mean = neighbour_sum / float(neighbour_count);
+                    if (luma > max(mean * 2.5, 2.0)) {
+                        float ratio = luma / max(mean, 0.25);
+                        float contrast = saturate((ratio - 2.5) / 1.5);
+                        bias = saturate((luma - 4.0) / 12.0) * 0.85 * contrast;
+                    }
+                }
+            }
         }
         if ((flags & 8u) != 0u) {
             bias = max(bias, saturate(transparency_in[id.xy]));
         }
         reactive_out[id.xy] = bias;
+    }
+    // Mask-only: the raw RR path wants the combined bias mask, not another
+    // G-buffer conversion.
+    if ((flags & 32u) != 0u) {
+        return;
     }
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
@@ -743,13 +778,14 @@ struct Has {
     masks: [bool; 2],
     /// The turn the water was kept in.
     water: Option<u32>,
+    /// Run only the mask part (the raw RR path).
+    mask_only: bool,
 }
 
 impl Has {
     fn flags(self) -> u32 {
-        let Has { hit, reactive, masks, water } = self;
-        // Bit 5 is free.
-        [hit, reactive, reactive && masks[0], reactive && masks[1], water.is_some(), false]
+        let Has { hit, reactive, masks, water, mask_only } = self;
+        [hit, reactive, reactive && masks[0], reactive && masks[1], water.is_some(), mask_only]
             .into_iter()
             .rev()
             .fold(water.unwrap_or(0), |flags, bit| flags << 1 | u32::from(bit))
@@ -853,11 +889,55 @@ pub(super) fn record(
         reactive: color.is_some(),
         masks: masks.each_ref().map(Option::is_some),
         water: water.map(|w| w.turn),
+        mask_only: false,
     };
     let writes: SmallVec<[&ID3D12Resource; 5]> = present.into_iter().flatten().collect();
     run(list, (&made.root, &made.pso), &table, &constants(render, view, has), &writes);
     drop(writes);
     Ok(outputs)
+}
+
+/// Runs only the mask part of the conversion over `render`: the combined
+/// title bias mask (reactive, transparency and firefly) for the raw RR path,
+/// which does not convert the G-buffer again. The G-buffer inputs are bound
+/// as null and never read; writes to the other guide targets are discarded.
+pub(super) fn record_mask(
+    list: &HostList,
+    render: [u32; 2],
+    kinds: Kinds,
+    color: Option<&ID3D12Resource>,
+    masks: &crate::dlss::RrMasks,
+) -> Option<ID3D12Resource> {
+    let host = crate::host::host()?;
+    let made = made(&host.device, kinds).ok()?;
+    let outputs = targets(&host.device, render, [false, true]).ok()?;
+    let reactive = outputs.reactive.as_ref()?;
+    let table = Table::new(list, &host.device).ok()?;
+    for register in 0..4 {
+        table.srv(register, None, DXGI_FORMAT_UNKNOWN);
+    }
+    table.srv(4, None, DXGI_FORMAT_R32_FLOAT);
+    // SAFETY: live D3D12 resource, if any.
+    let color_format = color.map_or(FORMAT, |t| unsafe { t.GetDesc() }.Format);
+    table.srv(5, color, color_format);
+    for (register, mask) in (6..).zip(masks) {
+        let (resource, format) = mask.as_ref().map_or((None, REACTIVE_FORMAT), |(r, f)| (Some(r), *f));
+        table.srv(register, resource, format);
+    }
+    for register in 8..11 {
+        table.srv(register, None, DXGI_FORMAT_UNKNOWN);
+    }
+    for (register, guide) in (0u32..).zip(GUIDES) {
+        table.uav(register, (register == 4).then_some(reactive), guide.format());
+    }
+    table.uav(5, None, super::water::DEPTH);
+    table.uav(6, None, super::water::SURFACE);
+    for (texture, _) in masks.iter().flatten() {
+        list.keep(texture);
+    }
+    let has = Has { reactive: true, masks: masks.each_ref().map(Option::is_some), mask_only: true, ..Has::default() };
+    run(list, (&made.root, &made.pso), &table, &constants(render, None, has), &[reactive]);
+    outputs.reactive
 }
 
 #[cfg(test)]
@@ -974,9 +1054,10 @@ mod tests {
             let flags_of = |has| constants([1280, 720], None, has)[15];
             assert_eq!(flags_of(Has { reactive: true, masks, ..Has::default() }), flags);
             assert_eq!(flags_of(Has { hit: true, masks, ..Has::default() }), 1);
-            assert_eq!(flags_of(Has { hit: true, reactive: true, masks, water: Some(2) }), flags + 17 + (2 << 6));
+            assert_eq!(flags_of(Has { hit: true, reactive: true, masks, water: Some(2), mask_only: false }), flags + 17 + (2 << 6));
         }
         assert_eq!(Has { water: Some(0), ..Has::default() }.flags(), 16);
+        assert_eq!(Has { mask_only: true, ..Has::default() }.flags(), 32);
     }
 
     /// Waits for the pass, which is made on a thread of its own.
@@ -1148,7 +1229,10 @@ mod tests {
         assert_eq!(title.trim(), "bias = saturate(reactive_in[id.xy]);");
         let fallback = block_after("} else {");
         assert!(fallback.contains("color_in[id.xy]"));
-        assert!(fallback.contains("bias = saturate((luma - 4.0) / 12.0) * 0.85;"));
+        // The luma term keeps LMB's 3x3 spatial-contrast guard against fireflies.
+        assert!(fallback.contains("neighbour_sum"));
+        assert!(fallback.contains("contrast = saturate((ratio - 2.5) / 1.5);"));
+        assert!(fallback.contains("bias = saturate((luma - 4.0) / 12.0) * 0.85 * contrast;"));
         let glass = block_after("if ((flags & 8u) != 0u) {");
         assert_eq!(glass.trim(), "bias = max(bias, saturate(transparency_in[id.xy]));");
     }

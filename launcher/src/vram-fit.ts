@@ -23,8 +23,9 @@ function fitValues() {
 }
 
 function trimContext() {
-  // Console and its detail overrides must be undone together.
-  return JSON.stringify([state.config.paths.dataDir, state.config.launch.console, ...fitHardware(state.hardware)])
+  // Console and its detail overrides must be undone together. Beer RR locks
+  // Ray Reconstruction, so a trim from before the toggle must not be undone.
+  return JSON.stringify([state.config.paths.dataDir, state.config.launch.console, state.config.launch.beerRr, ...fitHardware(state.hardware)])
 }
 
 // Drop unchanged tier defaults and relinquish individual fields as soon as

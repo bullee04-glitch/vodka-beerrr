@@ -23,17 +23,20 @@ type Routine = extern "system" fn(quiesced: u8, context: *mut c_void);
 
 /// Registration id, routine and context of each suspend routine.
 static ROUTINES: Mutex<Vec<(usize, Routine, usize)>> = Mutex::new(Vec::new());
+/// Registration id, routine and context of each constrained routine, which
+/// runs before the suspend routines (as the console notifies it).
+static CONSTRAINED: Mutex<Vec<(usize, Routine, usize)>> = Mutex::new(Vec::new());
 
 fn routines() -> MutexGuard<'static, Vec<(usize, Routine, usize)>> {
     ROUTINES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// How long the console lets suspend routines run before it ends the title.
-const SUSPEND_DEADLINE: Duration = Duration::from_secs(1);
+fn constrained() -> MutexGuard<'static, Vec<(usize, Routine, usize)>> {
+    CONSTRAINED.lock().unwrap_or_else(|e| e.into_inner())
+}
 
-const ERROR_INVALID_PARAMETER: u32 = 87;
-
-pub extern "system" fn RegisterAppStateChangeNotification(
+fn register(
+    entries: &Mutex<Vec<(usize, Routine, usize)>>,
     routine: Option<Routine>,
     context: *mut c_void,
     registration: *mut usize,
@@ -46,14 +49,39 @@ pub extern "system" fn RegisterAppStateChangeNotification(
     }
     static NEXT: AtomicUsize = AtomicUsize::new(1);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    routines().push((id, routine, context as usize));
+    entries.lock().unwrap_or_else(|e| e.into_inner()).push((id, routine, context as usize));
     // SAFETY: checked non-null; the title passes room for its registration.
     unsafe { registration.write(id) };
     0
 }
 
+/// How long the console lets suspend routines run before it ends the title.
+const SUSPEND_DEADLINE: Duration = Duration::from_secs(1);
+
+const ERROR_INVALID_PARAMETER: u32 = 87;
+
+pub extern "system" fn RegisterAppStateChangeNotification(
+    routine: Option<Routine>,
+    context: *mut c_void,
+    registration: *mut usize,
+) -> u32 {
+    register(&ROUTINES, routine, context, registration)
+}
+
 pub extern "system" fn UnregisterAppStateChangeNotification(registration: usize) {
     routines().retain(|&(id, ..)| id != registration);
+}
+
+pub extern "system" fn RegisterAppConstrainedChangeNotification(
+    routine: Option<Routine>,
+    context: *mut c_void,
+    registration: *mut usize,
+) -> u32 {
+    register(&CONSTRAINED, routine, context, registration)
+}
+
+pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: usize) {
+    constrained().retain(|&(id, ..)| id != registration);
 }
 
 /// The window procedure a title window had before ours.
@@ -239,7 +267,8 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         return;
     }
     let suspend = routines().clone();
-    tracing::info!(routines = suspend.len(), "title: suspending ({why})");
+    let constrained = constrained().clone();
+    tracing::info!(routines = suspend.len(), constrained = constrained.len(), "title: suspending ({why})");
     // Whoever comes first (the routines or the deadline) runs `then`; the
     // other waits for it, so the process never ends halfway through.
     let then = std::sync::Arc::new(Mutex::new(Some(then)));
@@ -260,6 +289,14 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     std::thread::spawn(move || {
         larp_tracy::thread_name("larp: title suspend routines");
         super::placement::title_thread();
+        // The constrained notification comes first and may unregister a
+        // suspend routine, so read those after it (larp-more-better v0.8.1).
+        for (_, routine, context) in constrained {
+            routine(1, context as *mut c_void);
+        }
+        // Snapshot after the constrained callbacks: one of them may have
+        // unregistered a suspend routine. Never hold the lock across title code.
+        let suspend = routines().clone();
         for (_, routine, context) in suspend {
             routine(1, context as *mut c_void);
         }
@@ -505,6 +542,8 @@ pub(crate) fn module() -> HleModule {
         exports: vec![
             hle_export!(RegisterAppStateChangeNotification),
             hle_export!(UnregisterAppStateChangeNotification),
+            hle_export!(RegisterAppConstrainedChangeNotification),
+            hle_export!(UnregisterAppConstrainedChangeNotification),
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
         ],

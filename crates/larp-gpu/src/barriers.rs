@@ -134,6 +134,12 @@ pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
 /// A layout that is left as it is (Beer RR guides, from larp-more-better
 /// v0.8.1, GPL-3.0-or-later).
 pub(crate) const LAYOUT_KEEP: u32 = u32::MAX - 1;
+
+/// The layout a barrier really states: a full discard names none, so it keeps
+/// what the resource had (as larp-more-better v0.8.1 does).
+pub(crate) fn stated_layout(layout: [u32; 2]) -> u32 {
+    if layout == [LAYOUT_UNDEFINED, LAYOUT_UNDEFINED] { LAYOUT_KEEP } else { layout[1] }
+}
 pub(crate) const LAYOUT_COMMON: u32 = 0;
 const LAYOUT_GENERIC_READ: u32 = 1;
 const LAYOUT_RENDER_TARGET: u32 = 2;
@@ -407,7 +413,7 @@ pub(crate) fn resolve_subresource_layout(
     }
     let mut layout = initial;
     for (sub, stated) in entries {
-        if subresource_in_range(shape, sub, subresource) {
+        if stated != LAYOUT_KEEP && subresource_in_range(shape, sub, subresource) {
             layout = stated;
         }
     }
@@ -1283,10 +1289,11 @@ impl Read {
         };
         let mut discard = first.discards_contents();
         let mut sub = first.sub;
-        let mut layout = first.layout[1];
+        let mut layout = stated_layout(first.layout);
         for (next_at, next, next_written) in entries {
             discard |= next.discards_contents();
-            if at == next_at && layout == next.layout[1] {
+            let next_layout = stated_layout(next.layout);
+            if at == next_at && layout == next_layout {
                 if sub == next.sub {
                     written |= next_written;
                     continue;
@@ -1298,7 +1305,7 @@ impl Read {
                 }
             }
             publish(at, sub, layout, written);
-            (at, sub, layout, written) = (next_at, next.sub, next.layout[1], next_written);
+            (at, sub, layout, written) = (next_at, next.sub, next_layout, next_written);
         }
         publish(at, sub, layout, written);
         discard
@@ -3265,6 +3272,13 @@ mod tests {
         assert_eq!(read.kept[1].access, [ACCESS_COMMON; 2]);
         #[cfg(feature = "diagnostics")]
         assert_eq!((read.widened, read.any_access), (2, 1));
+    }
+
+    #[test]
+    fn a_full_discard_states_no_layout() {
+        assert_eq!(stated_layout([LAYOUT_UNDEFINED, LAYOUT_UNDEFINED]), LAYOUT_KEEP);
+        assert_eq!(stated_layout([LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED]), LAYOUT_UNDEFINED);
+        assert_eq!(stated_layout([LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET]), LAYOUT_RENDER_TARGET);
     }
 
     #[test]

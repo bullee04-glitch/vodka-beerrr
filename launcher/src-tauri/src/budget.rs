@@ -55,6 +55,13 @@ fn measure(hw: &Hardware, config: &Config, values: &Values, observed: i64) -> Co
         other => other.into(),
     };
     let mut s = vram::Settings::from_choices(&opt.console, &output, |key| {
+        if opt.beer_rr {
+            match key {
+                "ray_reconstruction" => return "on".into(),
+                "upscaler" => return "dlss".into(),
+                _ => {}
+            }
+        }
         values.get(key).cloned().unwrap_or_else(|| "default".into())
     });
     s.dlss_preset.clone_from(&opt.dlss_preset);
@@ -216,6 +223,9 @@ fn evaluate(hw: &Hardware, config: &Config, settings: &Values, observed: i64) ->
             continue;
         }
         if !current.flagged_controls.contains(&key) {
+            continue;
+        }
+        if key == "ray_reconstruction" && config.launch.beer_rr {
             continue;
         }
         if key == "texture_detail" && values.get(key).is_some_and(|v| v == value) {

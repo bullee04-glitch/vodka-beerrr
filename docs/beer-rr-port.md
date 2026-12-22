@@ -28,6 +28,25 @@ Every ported file keeps its upstream notice ("Adapted from larp-more-better
 v0.8.1, GPL-3.0-or-later; Beer by Foxhound"). This is a GPL-3.0-or-later
 derivative work and is not relicensed.
 
+## Vodka 0.9 and updates
+
+- The launcher keeps Ray Reconstruction and DLSS enabled for Beer RR without
+  replacing the saved choices. Frame Generation keeps its own settings. The
+  deferred evaluate carries the title frame's camera and consumed input, as in
+  LMB, so the generator does not sample the replay thread.
+- Beer RR opts out of replacement shaders for the five raw siblings when
+  armed at launch. The normal shader replacements remain installed and are used
+  when Beer RR is off.
+- Place `vodka-keep-beer-rr.txt` in a Beer RR installation's portable folder to
+  protect it from a built-in update or rollback that omits Beer RR. Before
+  installing, the launcher requires support markers in both executables in the
+  verified archive. This does not modify the stock installation or prevent
+  external installers from overwriting the protected folder.
+- A new upstream version needs an upstream release containing the port or a
+  new build of this branch rebased onto that release. The marker is a package
+  compatibility check, not a gameplay test. Recheck arming, all raw siblings,
+  successful raw hit verdicts, and generated presents on each updated build.
+
 ## Shape of the port
 
 - `larp-shader`: the raw program table (`by_hash/rr_raw.rs`), the lowering

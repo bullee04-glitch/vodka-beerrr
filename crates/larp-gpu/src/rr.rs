@@ -639,6 +639,7 @@ pub(crate) fn decode_raw(
     use crate::barriers;
     use crate::rrdecode::RecordError;
 
+    STALE_GAP.set(None);
     // As larp-more-better v0.8.1's rr_inputs: a failed or unavailable RR
     // never decodes another frame (the dispatch falls back to SR).
     if crate::rrdecode::failed() {
@@ -655,7 +656,7 @@ pub(crate) fn decode_raw(
         return Err("the raw guide decoder requires oct24 normals, gloss and squared F0");
     }
     let bound = gbuffer::latest_for(render).ok_or("no G-buffer for the raw render size")?;
-    if bound.frame != crate::queue::presented() + 1 {
+    if bound.frame != crate::dlssfg::TitleFrameInputs::app_frame_now() {
         return Err("no current G-buffer for the raw frame");
     }
     let mut held = Vec::with_capacity(3);
@@ -718,14 +719,26 @@ pub(crate) fn decode_raw(
     })
 }
 
+/// The combined title bias mask (reactive, transparency, firefly) for a raw
+/// RR evaluate: the conversion pass runs its mask part only. None when it
+/// cannot be made; the raw path then binds the title's mask as before.
+pub(crate) fn record_mask_only(
+    list: &HostList,
+    render: [u32; 2],
+    color: Option<&ID3D12Resource>,
+    masks: crate::dlss::RrMasks,
+) -> Option<ID3D12Resource> {
+    let map = map().and_then(Result::ok)?;
+    convert::record_mask(list, render, convert::Kinds::of(map), color, &masks)
+}
+
 pub(crate) fn gather(
     list: &HostList,
     render: [u32; 2],
     flags: u32,
     color: Option<&ID3D12Resource>,
     depth: Option<&ID3D12Resource>,
-) -> Option<Guides> {
-    STALE_GAP.set(None);
+) -> Option<Guides> {    STALE_GAP.set(None);
     if !ready() {
         return None;
     }

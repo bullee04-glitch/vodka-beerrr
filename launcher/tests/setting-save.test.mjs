@@ -12,7 +12,7 @@ const names = [
   'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu', 'neuralRenderingGpu',
   'detectHardware', 'compactGpuName', 'getFieldDimState', 'renderTitleSettingRow', 'refreshSettings',
   'formatSliderReadout', 'selectedFrameGenProvider', 'frameGenProvider', 'launchHook', 'selectedLaunchHook', 'unlockerRelevant', 'warnNeuralRendering', 'neuralRenderingWarning',
-  'saveSegmentedSetting', 'setLaunchOptionValue',
+  'saveSegmentedSetting', 'setLaunchOptionValue', 'renderSwitch',
 ]
 const variables = ['TITLE_CASE']
 const launcherState = statements.find(node => ts.isClassDeclaration(node) && node.name.text === 'LauncherState')
@@ -31,7 +31,7 @@ function launcher(hardware, saved) {
       ['frame_generation', { key: 'frame_generation', label: 'Frame generation' }], ['frame_generator', { key: 'frame_generator', label: 'Frame generator' }],
       ['hdr', { label: 'HDR' }], ['display_mode', { label: 'Display mode' }], ['texture_detail', { label: 'Texture detail' }],
     ]),
-    settingCopy, friendlyDescriptions, hdrSliderFields, segmentedTitleControls, titleSwitchOff, t: text => text, flashes: [],
+    settingCopy, friendlyDescriptions, hdrSliderFields, percentageKeys, segmentedTitleControls, titleSwitchOff, t: text => text, flashes: [],
     vendor, hardware, hardwarePending: true,
     flushSettingWrites(message) {
       state.flashes.push(message)
@@ -368,6 +368,43 @@ test('Neural Rendering is opt-in on eligible native RTX GPUs with an upscaler an
   app.saveTitleSetting('neural_rendering_scale', '25%')
   assert.deepEqual(app.batch, { neural_rendering_scale: '25%' })
   assert.equal(app.settingValue('neural_rendering'), 'on')
+})
+
+test('Beer RR locks the effective Ray Reconstruction switch without changing its saved choice', () => {
+  const app = launcher({ ...nvidia, gpu: 'GeForce RTX 5070' }, { upscaler: 'dlss', ray_reconstruction: 'off', frame_generation: 'off' })
+  app.config = { launch: { beerRr: false } }
+  app.boot = { platform: { runnerChoices: [] } }
+  Object.assign(app, { displayChoice: app.settingValue, isTitleModified: () => true, esc: String, tx: String, icons: {} })
+  const rr = { key: 'ray_reconstruction', label: 'Ray Reconstruction' }
+  assert.equal(app.getFieldDimState('beerRr').disabled, false)
+  assert.equal(app.getFieldDimState('ray_reconstruction').disabled, false)
+  assert.equal(app.settingValue('ray_reconstruction'), 'off')
+
+  app.config.launch.beerRr = true
+  assert.equal(app.getFieldDimState('ray_reconstruction').disabled, true)
+  assert.equal(app.getFieldDimState('frame_generation').disabled, false)
+  assert.equal(app.getFieldDimState('upscaler').disabled, true)
+  assert.equal(app.settingValue('ray_reconstruction'), 'on')
+  assert.equal(app.settingValue('ray_reconstruction', 'saved'), 'off')
+  assert.match(app.renderTitleSettingRow(rr), /is-dimmed/)
+  assert.match(app.renderTitleSettingRow(rr), /data-title-switch="ray_reconstruction"[^>]* checked disabled>/)
+  // The lock is enforced on the write itself, not only by the disabled UI.
+  app.saveSegmentedSetting('ray_reconstruction', 'off')
+  assert.equal(app.pendingSettingWrites.ray_reconstruction, undefined)
+  assert.equal(app.settingValue('ray_reconstruction', 'saved'), 'off')
+
+  app.saveSegmentedSetting('frame_generation', '2x')
+  assert.equal(app.config.launch.beerRr, true)
+  assert.deepEqual(app.batch, { frame_generation: '2x' })
+  assert.equal(app.settingValue('frame_generation'), '2x')
+  assert.equal(app.getFieldDimState('ray_reconstruction').disabled, true)
+  app.config.launch.beerRr = false
+  assert.equal(app.getFieldDimState('ray_reconstruction').disabled, false)
+  assert.equal(app.settingValue('ray_reconstruction'), 'off')
+  assert.doesNotMatch(app.renderTitleSettingRow(rr), /data-title-switch="ray_reconstruction"[^>]* (checked|disabled)>/)
+  assert.equal(app.getFieldDimState('beerRr').disabled, false)
+  app.hardware = { ...nvidia, gpu: 'GeForce GTX 1660' }
+  assert.equal(app.getFieldDimState('beerRr').offHint, 'Beer RR requires a GeForce RTX card.')
 })
 
 test('Frame Warp works with DLSS or Auto Frame Generation on NVIDIA regardless of upscaler brand', () => {

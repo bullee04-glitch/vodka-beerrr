@@ -8,6 +8,44 @@ pub(super) struct Package {
     vodka: bool,
 }
 
+pub(super) const KEEP_BEER_RR: &str = "vodka-keep-beer-rr.txt";
+// One full log sentence: the compiler may merge short literals, so the
+// updater looks for the whole line the core prints at boot.
+const BEER_RR_CORE: &[u8] = b"VODKA-BEER-RR-CORE:1; Beer RR permits Frame Generation";
+
+impl Package {
+    pub(super) fn require_beer_rr(&self) -> Result<()> {
+        let contains = |bytes: &[u8], marker: &[u8]| bytes.windows(marker.len()).any(|part| part == marker);
+        let has_core = self.entries.iter().any(|(path, bytes)| {
+            path == Path::new("vodka.exe") && contains(bytes, BEER_RR_CORE)
+        });
+        ensure!(
+            has_core,
+            "This release does not include the Beer RR build this installation keeps. The current installation has been kept. Remove {} from the VODKA folder to accept stock releases.",
+            KEEP_BEER_RR
+        );
+        Ok(())
+    }
+}
+
+#[test]
+fn beer_rr_update_requires_the_core_to_keep_support() {
+    for (core, accepted) in [
+        (BEER_RR_CORE, true),
+        (b"stock core".as_slice(), false),
+        // A fragment of the boot line is not proof: the whole sentence must
+        // survive in the core.
+        (b"VODKA-BEER-RR-CORE:1;".as_slice(), false),
+    ] {
+        let package = Package {
+            entries: vec![(PathBuf::from("vodka.exe"), core.to_vec())],
+            launcher: None,
+            vodka: true,
+        };
+        assert_eq!(package.require_beer_rr().is_ok(), accepted);
+    }
+}
+
 pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Package> {
     let mut archive = ZipArchive::new(archive_file).context("Opening downloaded ZIP archive")?;
     let mut entries: Vec<(PathBuf, Vec<u8>)> = Vec::new();

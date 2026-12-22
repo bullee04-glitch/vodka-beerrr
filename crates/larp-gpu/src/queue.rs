@@ -1607,6 +1607,21 @@ const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }
 
+/// Suspend (0xb8 in newer queues): the title calls it on its way to being
+/// suspended (window closed, `larp_hle::modules::lifecycle`), at
+/// title+0x24900a5. The submissions sent to the card are settled so the
+/// queue is idle, as a suspended one is; arguments are not read.
+extern "system" fn suspend(_: This) -> HRESULT {
+    crate::host::settle_for_suspend();
+    S_OK
+}
+
+/// Resume (0xc0 in newer queues): nothing was stopped by [`suspend`], so
+/// the queue takes work again at once.
+extern "system" fn resume(_: This) -> HRESULT {
+    S_OK
+}
+
 /// The table has the newer queues' length, 38 methods (to 0x128): a call of
 /// one we do not have is answered and said, not a jump past the table.
 const fn queue_table(newer: bool) -> [*const (); 38] {
@@ -1616,6 +1631,11 @@ const fn queue_table(newer: bool) -> [*const (); 38] {
         let (slot, method) = METHODS[i];
         f[if newer { newer_slot(slot) } else { slot }] = method;
         i += 1;
+    }
+    if newer {
+        // Suspend and resume exist only in the newer layout (0xb8/0xc0).
+        f[23] = suspend as *const ();
+        f[24] = resume as *const ();
     }
     f
 }

@@ -535,12 +535,15 @@ pub(in crate::rrraw) fn ordered_layout0(list: &HostList, copy: &Arc<HostTexture>
 }
 
 pub(crate) fn submitted<T>(key: FrameKey, layouts: Arc<PrefixLayouts>, run: impl FnOnce() -> T) -> T {
-    let previous_key = SUBMITTED.replace(Some(key));
-    let previous_layouts = PREFIX_LAYOUTS.replace(Some(layouts));
-    let result = run();
-    PREFIX_LAYOUTS.replace(previous_layouts);
-    SUBMITTED.set(previous_key);
-    result
+    struct Restore(Option<FrameKey>, Option<Arc<PrefixLayouts>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PREFIX_LAYOUTS.replace(self.1.take());
+            SUBMITTED.set(self.0.take());
+        }
+    }
+    let _restore = Restore(SUBMITTED.replace(Some(key)), PREFIX_LAYOUTS.replace(Some(layouts)));
+    run()
 }
 
 pub(crate) fn prefix_views(frame: FrameKey) -> PrefixLayouts {
@@ -554,12 +557,15 @@ pub(crate) fn translating<T>(
     captures: Option<Arc<Mutex<Held>>>,
     translate: impl FnOnce() -> T,
 ) -> T {
-    let previous = TRANSLATING.replace(key);
-    let local = LOCAL.replace(captures);
-    let result = translate();
-    LOCAL.replace(local);
-    TRANSLATING.set(previous);
-    result
+    struct Restore(Option<FrameKey>, Option<Arc<Mutex<Held>>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LOCAL.replace(self.1.take());
+            TRANSLATING.set(self.0.take());
+        }
+    }
+    let _restore = Restore(TRANSLATING.replace(key), LOCAL.replace(captures));
+    translate()
 }
 
 impl FrameKey {

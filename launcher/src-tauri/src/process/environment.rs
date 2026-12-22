@@ -376,6 +376,23 @@ fn build_for_adapter(
         Values::new()
     };
     let choice = FrameGenChoice::resolve(|key| ctx.inherited(key), &saved_settings);
+    if kind == Kind::Play && launch.beer_rr {
+        anyhow::ensure!(!crate::platform::WRAPPED, "Beer RR requires native Windows.");
+        anyhow::ensure!((adapter.nvidia_arch)().is_some(), "Beer RR requires a GeForce RTX card.");
+        let upscaler = saved_settings.get("upscaler").map(String::as_str).unwrap_or(DEFAULT);
+        anyhow::ensure!(
+            matches!(upscaler, DEFAULT | "dlss"),
+            "Beer RR requires Upscaler to be set to DLSS or Auto."
+        );
+        // The boot-only mode keeps its dependencies fixed in F10 without
+        // replacing the player's saved Ray Reconstruction or upscaler choices.
+        child
+            .env("LARP_RR_RAW", "1")
+            .env("LARP_RR_RAW_READY", "1")
+            .env("LARP_RR_RAW_TITLE", "beer")
+            .env("LARP_RR", "1")
+            .env("LARP_UPSCALER", "dlss");
+    }
     if kind == Kind::Play
         && let Some(rate) = choice.xess
     {

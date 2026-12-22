@@ -151,3 +151,44 @@ pub(crate) fn srv(
     }
     made.is_ok()
 }
+
+/// Use the title view's exact starting byte in a host buffer whose element
+/// grid does not match. Keeps the view within the resource and says nothing
+/// on refusal: the caller's null-view path already reports it.
+pub(crate) fn try_srv_at(
+    device: &ID3D12Device,
+    buffer: &ID3D12Resource,
+    desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+    element: u64,
+    base: u64,
+    width: u64,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> bool {
+    let Some(views) = by_offset(device).filter(|_| element != 0) else {
+        return false;
+    };
+    // SAFETY: the caller's view is a buffer's.
+    let view = unsafe { desc.Anonymous.Buffer };
+    let Some(offset) = view.FirstElement.checked_mul(element).and_then(|start| base.checked_add(start)) else {
+        return false;
+    };
+    let count = u64::from(view.NumElements).min(width.saturating_sub(offset) / element);
+    if count == 0 {
+        return false;
+    }
+    let by_bytes = Desc {
+        format: desc.Format,
+        dimension: BYTE_OFFSET,
+        mapping: desc.Shader4ComponentMapping,
+        offset,
+        size: count * element,
+        stride: view.StructureByteStride,
+        flags: view.Flags,
+    };
+    // SAFETY: the device's own method, a live buffer, a slot of a heap of ours.
+    let made = unsafe { (views.create)(views.device.as_raw(), buffer.as_raw(), &by_bytes, at) };
+    if made.is_ok() {
+        crate::shows::wrote(at, Some(buffer), "as a buffer view");
+    }
+    made.is_ok()
+}

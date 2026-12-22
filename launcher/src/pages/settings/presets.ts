@@ -2,7 +2,7 @@ import { icons, launchFields } from '../../controls'
 import { activeConsoleProfile, needsMoreVram, graphicsPresets, matchesPreset, presetHistory } from '../../graphics-presets'
 import { t } from '../../i18n'
 import {
-  getFieldDimState, isBusyProcess, isNvidiaGpu, renderSegmentedHtml, runtimeInstallStatus,
+  isBusyProcess, isNvidiaGpu, renderSegmentedHtml, runtimeInstallStatus,
   selectedFrameGenProvider, selectedRuntimes, settingValue, tx,
 } from '../../render'
 import { state } from '../../state'
@@ -25,12 +25,12 @@ export function renderConsoleProfileControl(): string {
 
 function renderDlssRuntimeCallouts(): string {
   if (!state.runtimesChecked) return ''
-  const dlssAvailable = !getFieldDimState('ray_reconstruction').disabled
+  const dlssAvailable = isNvidiaGpu() && ['default', 'dlss'].includes(settingValue('upscaler'))
   const fg = settingValue('frame_generation')
   const fgActive = fg !== 'default' && fg !== 'off'
   const wantsXess = settingValue('upscaler') === 'xess' || (fgActive && settingValue('frame_generator') === 'xess')
   const features = [
-    { enabled: isNvidiaGpu() && ['default', 'dlss'].includes(settingValue('upscaler')), id: 'dlss', label: 'DLSS' },
+    { enabled: dlssAvailable, id: 'dlss', label: 'DLSS' },
     { enabled: isNvidiaGpu() && !state.config.linux && settingValue('neural_rendering') === 'on',
       id: state.hardware?.arch === 'blackwell' ? 'dlss-nr' : 'dlss-nr-compat', label: t('Neural Rendering') },
     { enabled: selectedRuntimes().recommended.some(pkg => pkg.id === 'dlss-latewarp'),

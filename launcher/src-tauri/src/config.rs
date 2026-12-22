@@ -89,6 +89,7 @@ pub struct LaunchOptions {
     pub vice_city_pack: bool,
     pub dlss_preset: String,
     pub dlss_int8: String,
+    pub beer_rr: bool,
     pub rt: String,
     pub mip_bias: Option<f32>,
     /// Zero lets the runtime choose based on the available CPU threads.
@@ -137,6 +138,9 @@ impl LaunchOptions {
             auto_minimize: defaults.auto_minimize,
             auto_runtimes: defaults.auto_runtimes,
             gpu_crash_diagnostics: defaults.gpu_crash_diagnostics,
+            // A profile can be shared with another machine: only this one's
+            // hardware decides whether Beer RR can run.
+            beer_rr: defaults.beer_rr,
             ..self.clone()
         }
     }
@@ -154,6 +158,7 @@ impl LaunchOptions {
             auto_minimize: local.auto_minimize,
             auto_runtimes: local.auto_runtimes,
             gpu_crash_diagnostics: local.gpu_crash_diagnostics,
+            beer_rr: local.beer_rr,
             ..self.clone()
         }
     }
@@ -172,6 +177,7 @@ impl Default for LaunchOptions {
             vice_city_pack: false,
             dlss_preset: DEFAULT.into(),
             dlss_int8: "off".into(),
+            beer_rr: false,
             rt: "hardware".into(),
             mip_bias: None,
             subrender_workers: 0,

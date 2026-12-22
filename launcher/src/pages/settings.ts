@@ -63,6 +63,9 @@ function refreshSettingsViewPreservingFocus(): void {
 // unlocker opt-out alone when the player changes unrelated settings. Off, FSR
 // and XeSS need no provider and keep the choice for the next switch to DLSS.
 function saveSegmentedSetting(key: string, value: string): void {
+  // Beer RR fixes Ray Reconstruction on; its saved choice comes back when
+  // Beer RR is turned off, so no reset or shortcut may clear it meanwhile.
+  if (key === 'ray_reconstruction' && state.config.launch.beerRr) return
   saveTitleSetting(key, value)
   if (key !== 'frame_generation' && key !== 'frame_generator') return
   if (state.hardwarePending || !state.hardware || state.hardware.arch === 'unknown') return
@@ -242,6 +245,7 @@ function decorateRow(row: HTMLElement, key: string): void {
   const existing = cell.querySelector<HTMLButtonElement>('.revert-btn')
   if (existing) {
     // A disabled dependency can still have an explicit preference to clear.
+    if (key === 'ray_reconstruction' && state.config.launch.beerRr) return
     if (key !== 'frame_generator' || !state.hardwarePending) existing.disabled = false
     return
   }

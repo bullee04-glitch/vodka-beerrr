@@ -961,7 +961,9 @@ pub(crate) fn boot_surfaces() -> bool {
 }
 
 pub(crate) fn boot_frame() -> Option<BootFrame> {
-    boot_mode().then(|| beer().frame(crate::queue::presented() + 1, boot_knobs()))
+    // A deferred evaluate replays after later presents: use the frame the
+    // dispatch was recorded on (larp-more-better v0.8.1's captured inputs).
+    boot_mode().then(|| beer().frame(crate::dlssfg::TitleFrameInputs::app_frame_now(), boot_knobs()))
 }
 
 pub(crate) fn boot_generation() -> u64 {
@@ -981,8 +983,10 @@ pub(crate) fn boot_eval_reset() -> bool {
     std::mem::take(&mut beer().reset_pending)
 }
 
+/// The evaluate ran under the app frame it was recorded on (a deferred tail can
+/// replay after later presents); keep that identity instead of the live one.
 fn submitted_boot_frame(beer: &mut Beer, frame: BootFrame) -> BootFrame {
-    beer.frame_in(frame.generation, crate::queue::presented() + 1, frame.token.knobs)
+    beer.frame_in(frame.generation, frame.sequence, frame.token.knobs)
 }
 
 #[derive(Clone, Copy)]
