@@ -101,6 +101,15 @@ float clean_hdr(float v) {
     return (isfinite(v) && v > 0.0) ? min(v, 65000.0) : 0.0;
 }
 
+float clean_mask(float v) {
+    return isfinite(v) ? saturate(v) : 0.0;
+}
+
+float hdr_luma(float4 c) {
+    float3 rgb = float3(clean_hdr(c.x), clean_hdr(c.y), clean_hdr(c.z));
+    return dot(rgb, float3(0.2126, 0.7152, 0.0722));
+}
+
 float3 oct24(float3 gba) {
     uint3 b = (uint3)round(saturate(gba) * 255.0);
     uint p = b.x | (b.y << 8) | (b.z << 16);
@@ -146,49 +155,43 @@ void scene(uint3 id) {
         hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
     }
     if ((flags & 2u) != 0u) {
-        float bias;
-        if ((flags & 4u) != 0u) {
-            bias = saturate(reactive_in[id.xy]);
-        } else {
-            float3 c = color_in[id.xy].rgb;
-            float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
-            float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
-            bias = 0.0;
-            if (luma > 4.0) {
-                // Local 3x3 spatial-contrast guard (larp-more-better v0.8.1):
-                // flat sunlit surfaces stay at 0 while isolated glints keep
-                // their full reactive protection.
-                uint cw, ch;
-                color_in.GetDimensions(cw, ch);
-                int2 centre = int2(id.xy);
-                int2 most = int2(min(cw, width), min(ch, height)) - 1;
-                float neighbour_sum = 0.0;
-                uint neighbour_count = 0u;
-                [unroll] for (int dy = -1; dy <= 1; ++dy) {
-                    [unroll] for (int dx = -1; dx <= 1; ++dx) {
-                        if (dx == 0 && dy == 0) continue;
-                        int2 q = centre + int2(dx, dy);
-                        if (q.x < 0 || q.y < 0 || q.x > most.x || q.y > most.y) continue;
-                        float3 n = color_in.Load(int3(q, 0)).rgb;
-                        float3 ns = all(isfinite(n)) ? max(n, 0.0) : float3(0.0, 0.0, 0.0);
-                        neighbour_sum += dot(ns, float3(0.2126, 0.7152, 0.0722));
-                        neighbour_count += 1u;
-                    }
+        // LMB's continuous mask: max(title reactive, transparency, firefly),
+        // the firefly term kept even when the title supplies a mask.
+        float luma = hdr_luma(color_in[id.xy]);
+        float firefly = 0.0;
+        if (luma > 4.0) {
+            // Local 3x3 spatial-contrast guard (larp-more-better v0.8.1):
+            // flat sunlit surfaces stay at 0 while isolated glints keep
+            // their full reactive protection.
+            uint cw, ch;
+            color_in.GetDimensions(cw, ch);
+            int2 centre = int2(id.xy);
+            int2 most = int2(min(cw, width), min(ch, height)) - 1;
+            float neighbour_sum = 0.0;
+            uint neighbour_count = 0u;
+            [unroll] for (int dy = -1; dy <= 1; ++dy) {
+                [unroll] for (int dx = -1; dx <= 1; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    int2 q = centre + int2(dx, dy);
+                    if (q.x < 0 || q.y < 0 || q.x > most.x || q.y > most.y) continue;
+                    neighbour_sum += hdr_luma(color_in.Load(int3(q, 0)));
+                    neighbour_count += 1u;
                 }
-                if (neighbour_count > 0u) {
-                    float mean = neighbour_sum / float(neighbour_count);
-                    if (luma > max(mean * 2.5, 2.0)) {
-                        float ratio = luma / max(mean, 0.25);
-                        float contrast = saturate((ratio - 2.5) / 1.5);
-                        bias = saturate((luma - 4.0) / 12.0) * 0.85 * contrast;
-                    }
+            }
+            if (neighbour_count > 0u) {
+                float mean = neighbour_sum / float(neighbour_count);
+                if (luma > max(mean * 2.5, 2.0)) {
+                    float ratio = luma / max(mean, 0.25);
+                    float contrast = saturate((ratio - 2.5) / 1.5);
+                    firefly = saturate((luma - 4.0) / 12.0) * 0.85 * contrast;
                 }
             }
         }
+        float title_mask = (flags & 4u) != 0u ? clean_mask(reactive_in[id.xy]) : 0.0;
         if ((flags & 8u) != 0u) {
-            bias = max(bias, saturate(transparency_in[id.xy]));
+            title_mask = max(title_mask, clean_mask(transparency_in[id.xy]));
         }
-        reactive_out[id.xy] = bias;
+        reactive_out[id.xy] = saturate(max(title_mask, firefly));
     }
     // Mask-only: the raw RR path wants the combined bias mask and a
     // sanitized colour, not another G-buffer conversion.
@@ -637,6 +640,8 @@ static TARGETS: Mutex<HeldTargets> = Mutex::new(HeldTargets(None));
 pub(super) fn release_targets() {
     let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).0.take();
     drop(targets);
+    let color = MASK_COLOR.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(color);
     // Lists that still name the ring's heap keep it.
     let ring = RING.lock().unwrap_or_else(|e| e.into_inner()).0.take();
     drop(ring);
@@ -961,7 +966,7 @@ pub(super) fn record_mask(
         table.srv(register, None, DXGI_FORMAT_UNKNOWN);
     }
     table.srv(4, None, DXGI_FORMAT_R32_FLOAT);
-    table.srv(5, color, color_desc.map_or(FORMAT, |desc| desc.Format));
+    table.srv(5, color, color_format.unwrap_or_else(|| color_desc.map_or(FORMAT, |desc| desc.Format)));
     for (register, mask) in (6..).zip(masks) {
         let (resource, format) = mask.as_ref().map_or((None, REACTIVE_FORMAT), |(r, f)| (Some(r), *f));
         table.srv(register, resource, format);
@@ -1273,17 +1278,13 @@ mod tests {
     }
 
     #[test]
-    fn mask_combine_uses_luminance_only_without_a_title_mask() {
-        let title = block_after("if ((flags & 4u) != 0u) {");
-        assert_eq!(title.trim(), "bias = saturate(reactive_in[id.xy]);");
-        let fallback = block_after("} else {");
-        assert!(fallback.contains("color_in[id.xy]"));
-        // The luma term keeps LMB's 3x3 spatial-contrast guard against fireflies.
-        assert!(fallback.contains("neighbour_sum"));
-        assert!(fallback.contains("contrast = saturate((ratio - 2.5) / 1.5);"));
-        assert!(fallback.contains("bias = saturate((luma - 4.0) / 12.0) * 0.85 * contrast;"));
-        let glass = block_after("if ((flags & 8u) != 0u) {");
-        assert_eq!(glass.trim(), "bias = max(bias, saturate(transparency_in[id.xy]));");
+    fn mask_combine_is_the_max_of_title_mask_transparency_and_firefly() {
+        let mask = block_after("if ((flags & 2u) != 0u) {");
+        assert!(mask.contains("hdr_luma(color_in[id.xy])"));
+        assert!(mask.contains("clean_mask(reactive_in[id.xy])"));
+        assert!(mask.contains("clean_mask(transparency_in[id.xy])"));
+        assert!(mask.contains("reactive_out[id.xy] = saturate(max(title_mask, firefly));"));
+        assert!(mask.contains("contrast = saturate((ratio - 2.5) / 1.5);"));
     }
 
     #[test]

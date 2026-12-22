@@ -155,6 +155,8 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
 
 function saveTitleSetting(key: string, nextValue: string, label?: string, debounceMs = 0): void {
   if (state.config?.linux && Object.hasOwn(state.config.linux.pins, key)) return
+  // Beer RR fixes Ray Reconstruction on; every writer keeps the saved choice.
+  if (key === 'ray_reconstruction' && state.config?.launch.beerRr) return
   state.settingsRequest++ // Invalidate older reads and writes even while this edit is debounced.
   if (nextValue === 'default') delete state.values[key]
   else state.values[key] = nextValue
