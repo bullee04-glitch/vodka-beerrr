@@ -2323,11 +2323,7 @@ fn submitted_prefix(lists: &[This], graphics: bool, mut send: Option<impl FnOnce
                             overlay_rr_prefix_layouts(back, &mut layouts);
                         }
                     }
-                    let set = recording.rr_prefix.set((key, Arc::new(layouts)));
-                    static PREFIX_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                    if PREFIX_SEEN.fetch_add(1, Relaxed) < 8 {
-                        tracing::info!(?key, graphics, set_ok = set.is_ok(), "LARP_RR_RAW_DEFER prefix");
-                    }
+                    let _ = recording.rr_prefix.set((key, Arc::new(layouts)));
                 }
             }
             release_rr_tail(&mut locked_front(title_list));

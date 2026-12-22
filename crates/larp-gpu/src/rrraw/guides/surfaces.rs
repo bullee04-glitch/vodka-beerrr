@@ -509,11 +509,6 @@ pub(crate) fn capture_key() -> Option<FrameKey> {
     SUBMITTED.get().or_else(|| TRANSLATING.get()).or_else(render_key)
 }
 
-/// The submitted and translating keys on this thread, for diagnostics.
-pub(crate) fn capture_sources() -> (Option<FrameKey>, Option<FrameKey>) {
-    (SUBMITTED.get(), TRANSLATING.get())
-}
-
 pub(crate) type PrefixLayouts = Vec<(Arc<HostTexture>, Option<u32>)>;
 
 fn prefix_layout0(layouts: &PrefixLayouts, copy: &Arc<HostTexture>) -> Option<u32> {
@@ -775,11 +770,6 @@ pub(crate) fn take_for_eval(frame: FrameKey) -> Held {
     });
     if held.is_empty() {
         RING_MISS.fetch_add(1, Relaxed);
-        static MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if MISSES.fetch_add(1, Relaxed) < 8 {
-            let keys: Vec<FrameKey> = frames().iter().map(|(key, _)| *key).collect();
-            tracing::info!(?frame, ?keys, "LARP_RR_RAW_SURFACE_KEY miss");
-        }
     }
     held
 }

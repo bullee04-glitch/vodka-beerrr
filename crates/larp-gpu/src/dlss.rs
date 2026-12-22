@@ -1993,17 +1993,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     // Beer RR: on a deferred thin front, the evaluate goes into an
     // RR_EVALUATE tail that runs after the preceding producer lists are
     // submitted (larp-more-better v0.8.1, GPL-3.0-or-later).
-    static DEFER_SEEN: AtomicU64 = AtomicU64::new(0);
-    let defer_seen = DEFER_SEEN.fetch_add(1, Relaxed);
-    if defer_seen < 8 && crate::rrraw::state::boot_mode() {
-        tracing::info!(
-            beer = crate::rrraw::beer_boot(),
-            surfaces = crate::rrraw::state::boot_surfaces(),
-            front = crate::list::is_deferred_front(title_list),
-            null = title_list.is_null(),
-            "LARP_RR_RAW_DEFER gate"
-        );
-    }
     if crate::rrraw::beer_boot()
         && crate::rrraw::state::boot_surfaces()
         && crate::list::is_deferred_front(title_list)
@@ -2176,17 +2165,6 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
     let surface_key = boot_raw
         .filter(|frame| frame.token.knobs.guides)
         .and_then(|_| crate::rrraw::guides::surfaces::capture_key());
-    static KEY_SEEN: AtomicU64 = AtomicU64::new(0);
-    if boot_raw.is_some() && KEY_SEEN.fetch_add(1, Relaxed) < 8 {
-        let (submitted_key, translating_key) = crate::rrraw::guides::surfaces::capture_sources();
-        tracing::info!(
-            ?surface_key,
-            ?submitted_key,
-            ?translating_key,
-            frame_sequence = boot_raw.map(|f| f.sequence),
-            "LARP_RR_RAW_DEFER key"
-        );
-    }
     let raw_route = boot_raw.is_some() || raw_eval.raw;
     let reset = reset || raw_eval.reset || raw_reset;
     let mut rr_ran = false;
