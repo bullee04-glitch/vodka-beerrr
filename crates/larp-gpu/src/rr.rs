@@ -656,7 +656,10 @@ pub(crate) fn decode_raw(
         return Err("the raw guide decoder requires oct24 normals, gloss and squared F0");
     }
     let bound = gbuffer::latest_for(render).ok_or("no G-buffer for the raw render size")?;
-    if bound.frame != crate::dlssfg::TitleFrameInputs::app_frame_now() {
+    // As LMB, one frame of age is accepted; the deferred evaluate can run
+    // just after the next G-buffer was bound.
+    let now = crate::dlssfg::TitleFrameInputs::app_frame_now();
+    if bound.frame > now || now.saturating_sub(bound.frame) > 1 {
         return Err("no current G-buffer for the raw frame");
     }
     let mut held = Vec::with_capacity(3);
