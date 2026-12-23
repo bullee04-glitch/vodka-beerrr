@@ -72,10 +72,21 @@ pub fn probe_mode() -> ProbeMode {
     *MODE.get_or_init(|| parse_probe_mode(std::env::var("LARP_RR_RAW_PROBE").ok().as_deref()))
 }
 
-/// The raw reflection title mode asked for at boot by `LARP_RR_RAW_TITLE`.
+/// The raw reflection title mode asked for at boot by `LARP_RR_RAW_TITLE`,
+/// or Beer when the settings file asks for Beer RR and the variable says
+/// nothing.
 pub fn title_mode() -> TitleMode {
     static MODE: OnceLock<TitleMode> = OnceLock::new();
-    *MODE.get_or_init(|| parse_title_mode(std::env::var("LARP_RR_RAW_TITLE").ok().as_deref()))
+    *MODE.get_or_init(|| {
+        title_mode_from(
+            parse_title_mode(std::env::var("LARP_RR_RAW_TITLE").ok().as_deref()),
+            larp_gpu::rrraw::beer_asked_by_settings(),
+        )
+    })
+}
+
+fn title_mode_from(env: TitleMode, beer_from_settings: bool) -> TitleMode {
+    if env == TitleMode::Off && beer_from_settings { TitleMode::Beer } else { env }
 }
 
 pub(crate) fn boot_mode(
@@ -663,7 +674,10 @@ pub fn loaded(image: &larp_loader::LoadedImage, prepared: &larp_loader::Prepared
         known,
         tls: Vec::new(),
     };
-    if !known || !larp_gpu::rrraw::requested() || !matches!(larp_loader::title_tls_index(), Some(1..)) {
+    // Sample the two TLS-containing check sites whenever they can be read:
+    // the settings file may ask for Beer RR later (it is read after this),
+    // and the guards are unused when no raw mode is asked for.
+    if !known || !matches!(larp_loader::title_tls_index(), Some(1..)) {
         return boot;
     }
     let mut page = None;
@@ -713,7 +727,8 @@ pub unsafe fn arm_at_boot(
     };
     let sites = plan(mode);
     let base = boot.base;
-    let ready = ready_flag(std::env::var("LARP_RR_RAW_READY").ok().as_deref());
+    let ready = ready_flag(std::env::var("LARP_RR_RAW_READY").ok().as_deref())
+        || larp_gpu::rrraw::beer_asked_by_settings();
     let outcome = if !boot.known {
         ArmOutcome::refused("unknown_build")
     } else if let Some(reason) =
@@ -777,6 +792,16 @@ mod tests {
         assert_eq!(parse_probe_mode(Some("1")), ProbeMode::Dense);
         assert_eq!(parse_probe_mode(Some("sparse")), ProbeMode::Sparse);
         assert_eq!(parse_probe_mode(Some("bogus")), ProbeMode::Off);
+    }
+
+    #[test]
+    fn beer_from_the_settings_file_is_the_title_mode_only_when_the_environment_is_silent() {
+        assert_eq!(title_mode_from(TitleMode::Off, false), TitleMode::Off);
+        assert_eq!(title_mode_from(TitleMode::Off, true), TitleMode::Beer);
+        assert_eq!(title_mode_from(TitleMode::Beer, false), TitleMode::Beer);
+        // An explicit environment mode wins over the saved switch.
+        assert_eq!(title_mode_from(TitleMode::Hooks, true), TitleMode::Hooks);
+        assert_eq!(title_mode_from(TitleMode::Full, true), TitleMode::Full);
     }
 
     #[test]

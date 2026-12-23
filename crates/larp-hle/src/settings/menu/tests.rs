@@ -519,6 +519,86 @@ fn a_frame_pacing_variable_wins_over_the_file_and_locks_the_row() {
 }
 
 #[test]
+fn an_open_menu_samples_launcher_changes_without_clobbering_a_preview() {
+    if !isolated(&[]) { return }
+    let mut s = menu_with_options();
+    s.path = std::env::temp_dir().join(format!("larp-menu-sync-{}.ini", std::process::id()));
+    std::fs::write(&s.path, "frame_pacing = off\n").unwrap();
+    let pacing = Item::Option("frame_pacing");
+    select(&mut s, Tab::Graphics, pacing);
+    let now = Instant::now();
+    input::poll_at(&mut s, 0, false, &[], now);
+    assert!(!larp_gpu::frame::frame_pacing());
+    let pacing_control = |s: &State| {
+        let view = s.menu.shown.as_ref().unwrap();
+        let Row::Setting(row) = &view.rows[view.selected] else { panic!() };
+        row.control.clone()
+    };
+    assert_eq!(pacing_control(&s), Control::Switch(false));
+
+    std::fs::write(&s.path, "frame_pacing = on\ncolor_filter = 75%\n").unwrap();
+    let early = now + Duration::from_millis(400);
+    input::poll_at(&mut s, 0, false, &[], early);
+    assert!(!larp_gpu::frame::frame_pacing(), "no disk sample yet");
+    let filter = Item::Option("color_filter");
+    assert!(change::edit(&mut s, filter, Action::Step(1), early));
+    assert_eq!(larp_gpu::color_filter::reduction_percent(), 25);
+
+    input::poll_at(&mut s, 0, false, &[], now + Duration::from_millis(500));
+    assert!(larp_gpu::frame::frame_pacing());
+    assert_eq!(pacing_control(&s), Control::Switch(true));
+    assert_eq!(option(&s, "color_filter").unwrap().written(), Some(75.0));
+    assert_eq!(larp_gpu::color_filter::reduction_percent(), 25);
+    assert!(change::flush(&mut s));
+    assert_eq!(option(&s, "color_filter").unwrap().written(), Some(25.0));
+    assert_eq!(larp_gpu::color_filter::reduction_percent(), 25);
+    assert!(std::fs::read_to_string(&s.path).unwrap().contains("frame_pacing = on"));
+
+    input::poll_at(&mut s, TOGGLE, true, &[], now + Duration::from_millis(510));
+    std::fs::write(&s.path, "frame_pacing = off\ncolor_filter = 25%\n").unwrap();
+    input::poll_at(&mut s, 0, false, &[], now + Duration::from_secs(1));
+    assert!(larp_gpu::frame::frame_pacing(), "no disk sample while closed");
+    input::poll_at(&mut s, TOGGLE, true, &[], now + Duration::from_secs(1));
+    assert!(!larp_gpu::frame::frame_pacing(), "reopening samples immediately");
+    std::fs::remove_file(s.path).unwrap();
+}
+
+#[test]
+fn launcher_reload_respects_runtime_gates_pins_and_queued_choices() {
+    if !isolated(&[]) { return }
+    let mut s = menu_with_options();
+    s.path = std::env::temp_dir().join(format!("larp-menu-sync-gates-{}.ini", std::process::id()));
+    let taa = s.opts.iter().position(|o| o.def.key == "taa").unwrap();
+    let pacing = s.opts.iter().position(|o| o.def.key == "frame_pacing").unwrap();
+    s.opts[pacing].env = Some(("on".into(), 1.0));
+    larp_gpu::frame::set_frame_pacing(true);
+    assert!(!larp_gpu::dlss::live());
+    std::fs::write(&s.path, "taa = 0\nframe_pacing = off\nupscaler = off\n").unwrap();
+    assert!(s.reload_saved());
+    assert_eq!(s.opts[taa].wanted, Some(0));
+    assert_eq!(s.opts[taa].running, None);
+    assert_eq!(s.opts[taa].queued, None);
+    assert_eq!(s.opts[pacing].wanted, Some(0));
+    assert_eq!(s.opts[pacing].written(), Some(1.0));
+    assert!(larp_gpu::frame::frame_pacing());
+    let upscaler = option(&s, "upscaler").unwrap();
+    assert!(upscaler.wanted.is_some());
+    assert_eq!(upscaler.running, None);
+
+    s.live = true;
+    s.opts[taa].queued = Some(Some(0));
+    std::fs::write(&s.path, "taa = 2\nframe_pacing = off\nupscaler = off\n").unwrap();
+    assert!(!s.reload_saved());
+    assert_eq!(s.opts[taa].queued, Some(Some(0)));
+    s.opts[taa].running = s.opts[taa].queued.take().unwrap();
+    assert!(s.reload_saved());
+    assert_eq!(s.opts[taa].running, Some(0));
+    assert_eq!(s.opts[taa].queued, Some(Some(2)));
+    assert!(QUEUED.load(std::sync::atomic::Ordering::Acquire));
+    std::fs::remove_file(s.path).unwrap();
+}
+
+#[test]
 fn neural_rendering_round_trips_launcher_and_f10_choices() {
     if !isolated(&[]) { return }
     use crate::settings::options;

@@ -199,6 +199,35 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+impl State {
+    /// Take the latest readable choices from the launcher (or another writer).
+    fn reload_saved(&mut self) -> bool {
+        let Ok(Some(text)) = read_settings(&self.path) else { return false };
+        let file = file::File::parse(&text);
+        let mut picks = vec![None; self.opts.len()];
+        for entry in file.entries() {
+            if let Some(i) = self.opts.iter().position(|o| o.def.key == entry.key && !o.def.at_launch())
+                && let Some(pick) = parse(self.opts[i].def, entry.value)
+            {
+                picks[i] = pick;
+            }
+        }
+        self.file = file;
+        let mut changed = false;
+        for (i, pick) in picks.into_iter().enumerate() {
+            let opt = &mut self.opts[i];
+            // Let the manager consume its existing edit before taking a
+            // different choice for the same setting on a later sample.
+            if opt.wanted != pick && opt.queued.is_none() {
+                opt.wanted = pick;
+                self.apply_saved_choice(i);
+                changed = true;
+            }
+        }
+        changed
+    }
+}
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
@@ -387,6 +416,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // `perf_alerts` is settings.ini only, like `frame_warp`: no
         // launch variable, nothing in the shader cache's key.
         Target::FirstPersonFov
+        | Target::BeerRr
         | Target::NeuralRendering
         | Target::NeuralRenderingScale
         | Target::NeuralRenderingPasses
@@ -474,6 +504,8 @@ fn ours(def: &Setting, value: Option<f64>) {
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
+        // Before the title starts: the raw chain arms from this at boot.
+        Target::BeerRr => larp_gpu::rrraw::ask_beer_from_settings(value == Some(1.0)),
         Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
         Target::NeuralRenderingPasses => larp_gpu::dlss::nr::ask_passes(value.map(|v| v as u32)),
@@ -549,6 +581,7 @@ fn ours_status(def: &Setting) -> String {
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
+        Target::BeerRr => larp_gpu::rrraw::state::beer_status().into(),
         Target::NeuralRendering
         | Target::NeuralRenderingScale
         | Target::NeuralRenderingPasses
@@ -654,7 +687,7 @@ pub fn prepare_options(path: &Path) {
     });
     let file = file::File::parse(text.as_deref().unwrap_or_default());
     for o in options(path, &file) {
-        if matches!(o.def.target, Target::ScreenEffect(_) | Target::AnisotropicFiltering) {
+        if matches!(o.def.target, Target::ScreenEffect(_) | Target::AnisotropicFiltering | Target::BeerRr) {
             ours(o.def, o.written());
         }
     }
@@ -1021,6 +1054,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Sharpening
             | Target::Sharpener
             | Target::RayReconstruction
+            | Target::BeerRr
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
             | Target::NeuralRenderingPasses
@@ -1081,6 +1115,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Sharpening
             | Target::Sharpener
             | Target::RayReconstruction
+            | Target::BeerRr
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
             | Target::NeuralRenderingPasses
@@ -1770,6 +1805,32 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reloading_beer_rr_changes_only_the_next_start() {
+        let dir = std::env::temp_dir().join(format!("vodka-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.ini");
+        std::fs::write(&path, "beer_rr = on\n").unwrap();
+        let mut s = State {
+            path: path.clone(),
+            file: file::File::parse("beer_rr = off\n"),
+            opts: options(&path, &file::File::parse("beer_rr = off\n")),
+            menu: menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let wanted = |s: &State| s.opts.iter().find(|o| o.def.key == "beer_rr").unwrap().wanted;
+        assert_eq!(wanted(&s), Some(0));
+        assert!(s.reload_saved());
+        assert_eq!(wanted(&s), Some(1), "the file is the shared value");
+        let beer = s.opts.iter().find(|o| o.def.key == "beer_rr").unwrap();
+        assert_eq!(beer.running, Some(0));
+        assert_eq!(beer.queued, None);
+        assert!(!s.reload_saved());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn taa_off_survives_boot_and_live_upscaler_switches() {
@@ -2533,6 +2594,34 @@ mod tests {
         *state() = None;
         larp_gpu::rr::ask(None);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn beer_rr_is_a_next_start_file_option_that_arms_the_raw_path() {
+        let def = SETTINGS.iter().find(|setting| setting.target == Target::BeerRr).unwrap();
+        assert_eq!(def.key, "beer_rr");
+        // No environment pin: the launcher's own toggle is separate.
+        assert_eq!(env(def), None);
+        assert_eq!(parse(def, "default"), Some(None));
+        assert_eq!(parse(def, "off"), Some(Some(0)));
+        assert_eq!(parse(def, "on"), Some(Some(1)));
+        assert_eq!(parse(def, "ON"), Some(Some(1)));
+        assert_eq!(parse(def, "sometimes"), None);
+        assert!(file::default_text().contains("beer_rr = default\n"));
+
+        let file = file::File::parse("[picture]\nbeer_rr = on\n");
+        let mut opts = options(Path::new("settings.ini"), &file);
+        let opt = opts.iter_mut().find(|o| o.def.target == Target::BeerRr).unwrap();
+        assert_eq!(opt.written(), Some(1.0));
+        // Arming happens before the title starts: never live.
+        assert!(matches!(opt.when(true), When::Start(_)));
+        assert!(matches!(opt.when(false), When::Start(_)));
+
+        // The value the boot arm reads, and its reset when the file says off.
+        ours(def, Some(1.0));
+        assert!(larp_gpu::rrraw::beer_asked_by_settings());
+        ours(def, Some(0.0));
+        assert!(!larp_gpu::rrraw::beer_asked_by_settings());
     }
 
     #[test]

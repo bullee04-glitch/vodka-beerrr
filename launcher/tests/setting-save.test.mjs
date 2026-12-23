@@ -3,7 +3,7 @@ import { createContext, Script } from 'node:vm'
 import test from 'node:test'
 import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
-import { fovSlider, friendlyDescriptions, hdrSliderFields, percentageKeys, segmentedTitleControls, titleSwitchOff } from '../src/controls.ts'
+import { fovSlider, friendlyDescriptions, hdrSliderFields, launchFields, percentageKeys, segmentedTitleControls, titleSwitchOff } from '../src/controls.ts'
 import { settingCopy } from '../src/pages/settings/copy.ts'
 import { vendor } from '../src/runtimePlan.ts'
 
@@ -12,7 +12,7 @@ const names = [
   'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu', 'neuralRenderingGpu',
   'detectHardware', 'compactGpuName', 'getFieldDimState', 'renderTitleSettingRow', 'refreshSettings',
   'formatSliderReadout', 'selectedFrameGenProvider', 'frameGenProvider', 'launchHook', 'selectedLaunchHook', 'unlockerRelevant', 'warnNeuralRendering', 'neuralRenderingWarning',
-  'saveSegmentedSetting', 'setLaunchOptionValue', 'renderSwitch',
+  'saveSegmentedSetting', 'setLaunchOptionValue', 'renderSwitch', 'renderLaunchFieldRow', 'isLaunchModified',
 ]
 const variables = ['TITLE_CASE']
 const launcherState = statements.find(node => ts.isClassDeclaration(node) && node.name.text === 'LauncherState')
@@ -143,6 +143,20 @@ test('a debounced edit invalidates an older read and keeps its timer when detect
   assert.equal(app.flashes.length, 0)
   app.timer()
   assert.deepEqual(app.batch, { gamma: '15' })
+})
+
+test('a late settings read from the previous data folder cannot populate the new folder', async () => {
+  const app = detecting('Play', {})
+  const read = Promise.withResolvers()
+  app.invoke = command => command === 'load_settings' ? read.promise : Promise.resolve(null)
+  const loading = app.refreshSettings()
+  app.config.paths.dataDir = 'B'
+  read.resolve({ beer_rr: 'on' })
+  await loading
+  assert.deepEqual(app.values, {})
+  assert.notEqual(app.settingsLoaded, true)
+  app.probe.resolve(nvidia)
+  await app.done
 })
 
 test('switching from XeSS 4x to Auto on Intel saves the FSR limit with the generator change', () => {
@@ -373,6 +387,7 @@ test('Neural Rendering is opt-in on eligible native RTX GPUs with an upscaler an
 test('Beer RR locks the effective Ray Reconstruction switch without changing its saved choice', () => {
   const app = launcher({ ...nvidia, gpu: 'GeForce RTX 5070' }, { upscaler: 'dlss', ray_reconstruction: 'off', frame_generation: 'off' })
   app.config = { launch: { beerRr: false } }
+  app.settingsLoaded = true
   app.boot = { platform: { runnerChoices: [] } }
   Object.assign(app, { displayChoice: app.settingValue, isTitleModified: () => true, esc: String, tx: String, icons: {} })
   const rr = { key: 'ray_reconstruction', label: 'Ray Reconstruction' }
@@ -405,6 +420,51 @@ test('Beer RR locks the effective Ray Reconstruction switch without changing its
   assert.equal(app.getFieldDimState('beerRr').disabled, false)
   app.hardware = { ...nvidia, gpu: 'GeForce GTX 1660' }
   assert.equal(app.getFieldDimState('beerRr').offHint, 'Beer RR requires a GeForce RTX card.')
+})
+
+test('the launcher can turn off F10 Beer RR even on unsupported hardware', () => {
+  for (const beerRr of [false, true]) {
+    const app = launcher(amd, { beer_rr: 'on', upscaler: 'fsr', ray_reconstruction: 'off' })
+    const configWrites = []
+    Object.assign(app, {
+      config: { launch: { beerRr } }, boot: { platform: { runnerChoices: ['wine'] }, defaultLaunch: { beerRr: false } },
+      launchFields, esc: String, tx: String, icons: {}, settingsLoaded: true, refreshSettingsViewPreservingFocus() {},
+      async saveConfig() { configWrites.push(app.config.launch.beerRr) },
+    })
+    const field = launchFields.find(field => field.key === 'beerRr')
+    assert.equal(app.beerRrEnabled(), true)
+    assert.equal(app.getFieldDimState('beerRr').disabled, false)
+    assert.match(app.getFieldDimState('beerRr').offHint, /Windows/)
+    assert.match(app.renderLaunchFieldRow(field), /data-option="beerRr"[^>]* checked>/)
+    assert.equal(app.getFieldDimState('upscaler').disabled, false)
+    assert.equal(app.settingValue('upscaler'), 'fsr')
+    assert.equal(app.settingValue('ray_reconstruction'), 'off')
+    app.saveSegmentedSetting('upscaler', 'xess')
+    assert.deepEqual(app.batch, { upscaler: 'xess' })
+
+    app.setLaunchOptionValue('beerRr', false)
+    assert.deepEqual(app.batch, { beer_rr: 'off' })
+    assert.deepEqual(configWrites, [])
+    assert.equal(app.beerRrEnabled(), false)
+    assert.equal(app.getFieldDimState('beerRr').disabled, true)
+    assert.equal(app.settingValue('upscaler'), 'xess')
+    assert.equal(app.settingValue('ray_reconstruction'), 'off')
+  }
+})
+
+test('an RTX player can repair a saved FSR conflict by switching the upscaler to DLSS', () => {
+  const app = launcher({ ...nvidia, gpu: 'GeForce RTX 5070 Ti' }, {
+    beer_rr: 'on', upscaler: 'fsr', ray_reconstruction: 'off',
+  })
+  Object.assign(app, { config: { launch: {} }, settingsLoaded: true })
+  assert.equal(app.beerRrEnabled(), true)
+  assert.equal(app.beerRrActive(), false)
+  assert.equal(app.getFieldDimState('upscaler').disabled, false)
+  app.saveSegmentedSetting('upscaler', 'dlss')
+  assert.deepEqual(app.batch, { upscaler: 'dlss' })
+  assert.equal(app.beerRrActive(), true)
+  assert.equal(app.settingValue('ray_reconstruction'), 'on')
+  assert.equal(app.settingValue('ray_reconstruction', 'saved'), 'off')
 })
 
 test('Frame Warp works with DLSS or Auto Frame Generation on NVIDIA regardless of upscaler brand', () => {
@@ -513,7 +573,10 @@ function writeFixture() {
     closing: false, closeFlushFailed: false, closeListener: undefined, updateLocksClose: () => false,
     isTauri: () => true, getCurrentWindow: () => appWindow,
     async invoke(cmd, args) {
-      if (cmd === 'save_config') calls.push(args.config.launch.console)
+      if (cmd === 'save_config') {
+        calls.push(args.config.launch.console)
+        await app.saveConfigFile?.(args.config)
+      }
       else if (cmd === 'save_settings') {
         calls.push({ ...args.changes })
         return app.saveIni()
@@ -526,6 +589,51 @@ function writeFixture() {
   writesScript.runInNewContext(app)
   return app
 }
+
+test('explicit Beer RR Off retires a legacy fallback only after the shared INI write succeeds', async () => {
+  const app = writeFixture()
+  app.config.launch.beerRr = true
+  app.pendingSettingWrites.beer_rr = 'off'
+  app.saveIni = () => { throw Error('INI unavailable') }
+  await app.flushSettingWrites()
+  assert.equal(app.config.launch.beerRr, true)
+  assert.deepEqual(app.calls, [{ beer_rr: 'off' }])
+
+  app.pendingSettingWrites.beer_rr = 'off'
+  app.saveIni = () => ({ beer_rr: 'off' })
+  app.saveConfigFile = config => assert.equal(config.launch.beerRr, false)
+  await app.flushSettingWrites()
+  assert.equal(app.config.launch.beerRr, false)
+  assert.equal(app.beerRrEnabled(), false)
+  app.values = {}
+  assert.equal(app.beerRrEnabled(), false, 'a recreated INI cannot reactivate the fallback')
+})
+
+test('a data folder change commits before switching snapshots and discards a stale queued settings batch', async () => {
+  const app = writeFixture()
+  app.config.launch.beerRr = true
+  app.settingsLoaded = true
+  const previousValues = app.values
+  app.saveConfigFile = () => { throw Error('config unavailable') }
+  await assert.rejects(app.saveConfig(undefined, { key: 'dataDir', value: 'new', previous: 'data' }), /config unavailable/)
+  assert.equal(app.config.paths.dataDir, 'data')
+  assert.equal(app.config.launch.beerRr, true)
+  assert.equal(app.values, previousValues)
+
+  const configWrite = Promise.withResolvers()
+  app.saveConfigFile = () => configWrite.promise
+  const change = app.saveConfig(undefined, { key: 'dataDir', value: 'new', previous: 'data' })
+  app.pendingPaths = new Set([change])
+  app.pendingSettingWrites.beer_rr = 'off'
+  const stale = app.flushSettingWrites()
+  assert.equal(app.config.paths.dataDir, 'data')
+  configWrite.resolve()
+  await Promise.all([change, stale])
+  assert.equal(app.config.paths.dataDir, 'new')
+  assert.equal(app.config.launch.beerRr, false)
+  assert.equal(app.settingsLoaded, false)
+  assert.deepEqual(app.calls, ['series-x', 'series-x'])
+})
 
 test('PC Setup rolls back the saved console and reports a rejected INI write', async () => {
   const app = writeFixture()

@@ -18,7 +18,7 @@ registerHooks({
     return next(specifier.startsWith('.') && !specifier.endsWith('.ts') ? specifier + '.ts' : specifier, context)
   },
 })
-const { settingsSections, startOnly, parents } = await import('../src/pages/settings/sections.ts')
+const { settingsSections, startOnly, parents, f10Only } = await import('../src/pages/settings/sections.ts')
 const { renderChoices } = await import('../src/ui.ts')
 const { highlighted, matchesTerms, searchAliases, searchTerms } = await import('../src/pages/settings/search.ts')
 const rust = path => readFileSync(new URL(path, import.meta.url), 'utf8')
@@ -132,8 +132,9 @@ test('each editable launcher, title, path and binding setting has exactly one se
   assert.equal(raw.length, 81)
   assert.deepEqual(sections.find(s => s.id === 'experimental').keys, raw.map(m => m[1]))
   const actions = [...bindings.match(/const ACTION_KEYS:[^=]+= &(\[[^;]+\]);/)[1].matchAll(/"(\w+)"/g)].map(m => m[1])
+  assert.deepEqual([...f10Only], ['beer_rr'])
   const expected = [
-    ...[...launchFields, ...pathFields, ...definitions].map(f => f.key),
+    ...[...launchFields, ...pathFields, ...definitions.filter(d => !f10Only.has(d.key))].map(f => f.key),
     ...actions, ...Object.keys(bindingDefaults),
     'theme', 'palette', 'language', 'uiScale', 'version', 'experimental', 'keybinds', 'preset', 'driverProfile',
     'rememberWindowState', 'desktopShortcut', 'aspectRatio',
@@ -143,7 +144,7 @@ test('each editable launcher, title, path and binding setting has exactly one se
   assert.deepEqual(keys.sort(), expected.sort())
   assert.deepEqual(Object.keys(actionContexts).sort(), actions.sort())
   assert.deepEqual([...startOnly].sort(), [
-    ...regular.filter(m => m[3] === 'Start').map(m => m[1]),
+    ...regular.filter(m => m[3] === 'Start' && !f10Only.has(m[1])).map(m => m[1]),
     ...raw.filter(m => m[2] === 'Start').map(m => m[1]), 'prompts',
   ].sort())
 })
@@ -384,7 +385,7 @@ function resetFixture() {
   const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
   const calls = []
   const state = {
-    tab: 'Settings', settingsTab: 'graphics', search: '', changedOnly: false, t, settingsSections,
+    tab: 'Settings', settingsTab: 'graphics', settingsLoaded: true, search: '', changedOnly: false, t, settingsSections,
     segmentedTitleControls: controls.segmentedTitleControls,
     definitions: new Map(definitions.map(d => [d.key, { ...d, launchOnly: d.key === 'resolution' }])),
     config: { launch: { console: 'series-x', resolution: 'default' }, language: 'auto', paths: { gameDir: 'game', bindings: 'custom.ini' } },
@@ -430,6 +431,29 @@ test('Graphics reset clears Pro detail with the tier and preserves Display edits
   ])
   assert.equal(state.config.launch.console, 'series-s')
   assert.deepEqual(state.values, { frame_rate: '30' })
+})
+
+test('Graphics reset waits for the current folder snapshot and discards a confirmation for an old folder', async () => {
+  const { state, calls } = resetFixture()
+  state.boot.defaultLaunch.beerRr = false
+  state.config.launch.beerRr = true
+  const confirmation = Promise.withResolvers()
+  let prompts = 0
+  state.confirmSection = () => { prompts++; return confirmation.promise }
+  state.settingsLoaded = false
+  await state.resetActiveSettingsTab({})
+  assert.equal(prompts, 0)
+  assert.deepEqual(calls, [])
+
+  state.settingsLoaded = true
+  const stale = state.resetActiveSettingsTab({})
+  state.config.paths = { ...state.config.paths, dataDir: 'another folder' }
+  confirmation.resolve(true)
+  await stale
+  assert.deepEqual(calls, [])
+
+  await state.resetActiveSettingsTab({})
+  assert.equal(calls[0].beer_rr, 'off')
 })
 
 test('confirmed Graphics reset invalidates both Undo paths even when console is unchanged', async () => {

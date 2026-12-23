@@ -1,8 +1,10 @@
 import { closeDropdown, dropdownTarget, syncDropdowns } from './dropdown'
 import { backendText } from './backend-text'
+import { beerRrBlocker } from './budget'
 import {
   allowsNative,
   automaticSwitchOptions,
+  beerRrRequested,
   decorationResolution,
   defaultUpscalerMode,
   fovSlider,
@@ -182,11 +184,24 @@ function profileEditBlocked(): boolean {
     !!state.setupBusy || state.updateInstalling || !!state.boot.platform?.importPath
 }
 
+export function beerRrEnabled(): boolean {
+  return beerRrRequested(state.config?.launch.beerRr, state.pendingSettingWrites?.beer_rr ?? state.values?.beer_rr)
+}
+
+function currentBeerRrBlocker(): string | undefined {
+  return beerRrBlocker(!!(state.config?.linux || state.boot?.platform?.runnerChoices?.length),
+    state.hardware, state.pendingSettingWrites?.upscaler ?? state.values?.upscaler)
+}
+
+export function beerRrActive(): boolean {
+  return beerRrEnabled() && !currentBeerRrBlocker()
+}
+
 function settingValue(key: string, source: 'effective' | 'saved' = 'effective'): string {
   const pins = state.config?.linux?.pins
-  // Beer RR fixes Ray Reconstruction on for the launch; a pin still wins.
-  if (source === 'effective' && key === 'ray_reconstruction' && state.config?.launch.beerRr
-      && !pins?.[key as keyof typeof pins]) return 'on'
+  // Beer RR fixes its dependencies for Play while preserving the saved choices.
+  if (source === 'effective' && (key === 'ray_reconstruction' || key === 'upscaler')
+      && !pins?.[key as keyof typeof pins] && beerRrActive()) return key === 'upscaler' ? 'dlss' : 'on'
   const value = pins?.[key as keyof typeof pins] ?? state.pendingSettingWrites[key] ?? state.values[key] ?? 'default'
   // Imported NVIDIA profiles use Auto (FSR) on known non-NVIDIA GPUs. Keep the INI intact for Undo and reset.
   if (source === 'effective' && key === 'frame_generator' && value === 'dlss' && !!state.hardware && !isNvidiaGpu()) return 'default'
@@ -202,6 +217,7 @@ function isTitleModified(key: string): boolean {
 }
 
 function isLaunchModified(key: keyof LaunchOptions): boolean {
+  if (key === 'beerRr') return beerRrEnabled() !== state.boot.defaultLaunch.beerRr
   return state.config.launch[key] !== state.boot.defaultLaunch[key]
 }
 
@@ -314,22 +330,18 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   const fgOff = fg === 'default' || fg === 'off'
   const gen = settingValue('frame_generator')
 
-  if (key === 'ray_reconstruction' && state.config.launch.beerRr) {
-    return { disabled: true, offHint: t('Beer RR keeps Ray Reconstruction on.') }
+  if (key === 'ray_reconstruction' && beerRrActive()) {
+    return { disabled: true, offHint: t('Beer RR keeps Ray Reconstruction on. Turn it off to change this.') }
   }
-  if (state.config.launch.beerRr && key === 'upscaler' && ['default', 'dlss'].includes(up)) {
-    return { disabled: true }
+  if (key === 'upscaler' && beerRrActive()) {
+    return { disabled: true, offHint: t('Beer RR uses DLSS upscaling. Turn it off to change this.') }
   }
-  if (key === 'beerRr' && !state.config.launch.beerRr) {
-    if (state.boot?.platform?.runnerChoices?.length) {
-      return { disabled: true, offHint: t('Beer RR requires native Windows.') }
-    }
-    if (!isNvidiaGpu() || !/\bRTX\b/i.test(state.hardware?.gpu ?? '')) {
-      return { disabled: true, offHint: t('Beer RR requires a GeForce RTX card.') }
-    }
-    if (up !== 'default' && up !== 'dlss') {
-      return { disabled: true, offHint: t('Only when Upscaler is set to DLSS or Auto.') }
-    }
+  if (key === 'beerRr' && !state.settingsLoaded) {
+    return { disabled: true, offHint: t('Loading settings…') }
+  }
+  if (key === 'beerRr') {
+    const blocker = currentBeerRrBlocker()
+    if (blocker) return { disabled: !beerRrEnabled(), offHint: t(blocker) }
   }
 
   if (key === 'frame_warp' || key === 'frame_warp_reach') {
@@ -680,11 +692,11 @@ function launchChoiceLabel(label: string): string {
 
 function renderLaunchFieldRow(field: LaunchFieldMeta, customControl?: string): string {
   const id = field.control === 'dll' ? 'path-mfgUnlocker' : 'option-' + field.key
-  const val = state.config.launch[field.key]
+  const val = field.key === 'beerRr' ? beerRrEnabled() : state.config.launch[field.key]
   const modified = isLaunchModified(field.key)
   const dim = getFieldDimState(field.key)
 
-  let desc = dim.disabled && dim.offHint ? dim.offHint : field.description
+  let desc = dim.offHint ?? field.description
 
   if (field.key === 'dsInput' && val === 'native') {
     desc = t('Other controllers pause while a PlayStation controller is connected.')

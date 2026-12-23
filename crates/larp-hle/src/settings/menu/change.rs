@@ -11,6 +11,9 @@ const PAUSE: Duration = Duration::from_millis(400);
 pub(super) fn default_value(s: &State, opt: &Opt) -> Option<f64> {
     let def = opt.def;
     match def.target {
+        // Old launcher configs can still supply the boot choice if the INI
+        // has no explicit value. Keep it editable for the next start.
+        Target::BeerRr if std::env::var_os("LARP_BEER_RR_DEFAULT").is_some_and(|v| v == "1") => Some(1.0),
         Target::Upscaler => Some(f64::from(larp_gpu::dlss::default_upscaler())),
         Target::UpscalerScale => Some(f64::from(larp_gpu::dlss::default_scale(crate::console::current()))),
         Target::FrameGenerator => {
@@ -196,7 +199,6 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     opt.wanted = to;
     let report = framegen::report(s, def.key);
     let later = waits_for_start(s, &s.opts[o], to);
-    let opt = &mut s.opts[o];
     let label = catalog::words(def.key).label;
     let value = to.map_or_else(|| "Default".into(), |i| catalog::choice(def.key, def.choices[i].text));
     let suffix = match &report.tag {
@@ -206,24 +208,11 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     };
     s.menu.report(Ok(()), &format!("{label}: {value}{suffix}"));
     let saved = format!("written to {}", s.path.display());
-    let when = match opt.when(s.live) {
-        w @ (When::Now | When::Reset) if !def.target.in_block() => {
-            opt.running = to;
-            ours(def, to.map(|i| def.choices[i].value));
-            if def.target == Target::Upscaler && s.live && crate::settings::queue_taa_for_switch(&mut s.opts) {
-                QUEUED.store(true, std::sync::atomic::Ordering::Release);
-            }
-            if w == When::Now {
-                "at once, by the layer"
-            } else {
-                "at the title's frame reset, which the layer asks for"
-            }.to_owned()
-        }
-        w @ (When::Now | When::Reset) => {
-            opt.queued = Some(to);
-            QUEUED.store(true, std::sync::atomic::Ordering::Release);
-            if w == When::Now { "at once" } else { "at once, by the title's frame reset" }.to_owned()
-        }
+    let when = match s.apply_saved_choice(o) {
+        When::Now if !def.target.in_block() => "at once, by the layer".to_owned(),
+        When::Reset if !def.target.in_block() => "at the title's frame reset, which the layer asks for".to_owned(),
+        When::Now => "at once".to_owned(),
+        When::Reset => "at once, by the title's frame reset".to_owned(),
         When::Start(why) => format!("at the next start ({why})"),
     };
     println!(
@@ -232,4 +221,30 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         was,
         s.opts[o].text(to)
     );
+}
+
+impl State {
+    /// Apply a saved choice through the same gates regardless of who wrote it.
+    pub(in crate::settings) fn apply_saved_choice(&mut self, i: usize) -> When {
+        let opt = &mut self.opts[i];
+        let def = opt.def;
+        let when = opt.when(self.live);
+        if opt.env.is_some() || matches!(when, When::Start(_)) {
+            return when;
+        }
+        if def.target.in_block() {
+            opt.queued = Some(opt.wanted);
+            QUEUED.store(true, std::sync::atomic::Ordering::Release);
+        } else {
+            opt.running = opt.wanted;
+            // Keep a held preview active; `running` is its rollback value.
+            if !previews(def) || self.menu.shown_index(Item::Option(def.key)).is_none() {
+                ours(def, opt.written());
+            }
+            if def.target == Target::Upscaler && self.live && crate::settings::queue_taa_for_switch(&mut self.opts) {
+                QUEUED.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        when
+    }
 }

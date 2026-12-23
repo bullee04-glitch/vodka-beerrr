@@ -524,8 +524,13 @@ fn beer_rr_locks_ray_reconstruction_for_play_without_rewriting_settings() {
     assert!(child_env(&play(&config).unwrap(), "LARP_RR").is_none());
 
     config.launch.beer_rr = true;
+    let rejected = prepare_command_for_gpu(&config, root, Kind::Play, None, || {
+        Some(("turing".into(), false))
+    }).unwrap_err();
+    assert!(rejected.to_string().contains("Beer RR requires a GeForce RTX card."));
     let child = play(&config).unwrap();
     for (key, value) in [
+        ("LARP_BEER_RR_DEFAULT", "1"),
         ("LARP_RR", "1"),
         ("LARP_RR_RAW", "1"),
         ("LARP_RR_RAW_READY", "1"),
@@ -549,6 +554,54 @@ fn beer_rr_locks_ray_reconstruction_for_play_without_rewriting_settings() {
     let child = play(&config).unwrap();
     assert!(child_env(&child, "LARP_RR").is_none());
     assert!(child_env(&child, "LARP_RR_RAW_READY").is_none());
+}
+
+#[test]
+fn saved_beer_rr_setting_starts_beer_without_the_launcher_toggle() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut config = shader_config(root);
+    assert!(!config.launch.beer_rr);
+    settings::save(
+        &config.paths.data_dir,
+        &Values::from([
+            ("upscaler".into(), "dlss".into()),
+            ("beer_rr".into(), "on".into()),
+        ]),
+    )
+    .unwrap();
+    let child = prepare_command(&config, root, Kind::Play).unwrap();
+    for (key, value) in [
+        ("LARP_RR", "1"),
+        ("LARP_RR_RAW", "1"),
+        ("LARP_RR_RAW_READY", "1"),
+        ("LARP_RR_RAW_TITLE", "beer"),
+        ("LARP_UPSCALER", "dlss"),
+    ] {
+        assert_eq!(child_env(&child, key), Some(std::ffi::OsStr::new(value)), "{key}");
+    }
+    // Read from the file, never rewritten by the launch.
+    assert_eq!(settings::load(&config.paths.data_dir).unwrap()["beer_rr"], "on");
+
+    // An incompatible saved upscaler can be recovered by clearing the F10
+    // request from Graphics; Play must use the saved upscaler again.
+    settings::save(&config.paths.data_dir, &Values::from([("upscaler".into(), "fsr".into())])).unwrap();
+    let rejected = prepare_command(&config, root, Kind::Play).unwrap_err();
+    assert!(rejected.to_string().contains("Turn off Beer RR in Settings → Graphics"));
+    settings::save(&config.paths.data_dir, &Values::from([("beer_rr".into(), "default".into())])).unwrap();
+    let child = prepare_command(&config, root, Kind::Play).unwrap();
+    assert!(child_env(&child, "LARP_RR_RAW_READY").is_none());
+    assert!(child_env(&child, "LARP_RR_RAW").is_none());
+    assert_eq!(settings::load(&config.paths.data_dir).unwrap()["upscaler"], "fsr");
+
+    // The launcher's own toggle still starts it alone.
+    settings::save(&config.paths.data_dir, &Values::from([("upscaler".into(), "dlss".into())])).unwrap();
+    config.launch.beer_rr = true;
+    let child = prepare_command(&config, root, Kind::Play).unwrap();
+    assert_eq!(child_env(&child, "LARP_RR_RAW_TITLE"), Some(std::ffi::OsStr::new("beer")));
+    settings::save(&config.paths.data_dir, &Values::from([("beer_rr".into(), "off".into())])).unwrap();
+    let child = prepare_command(&config, root, Kind::Play).unwrap();
+    assert!(child_env(&child, "LARP_RR_RAW_TITLE").is_none());
 }
 
 #[test]
@@ -602,7 +655,7 @@ fn ada_uses_only_one_ngx_hook_when_int8_upscaling_is_selected() {
     for mult in ["2x", "3x", "4x"] {
         set_frame_generation(&cfg, "dlss", mult);
         let child =
-            prepare_command_for_gpu(&cfg, root, Kind::Play, None, || Some("ada".into())).unwrap();
+            prepare_command_for_gpu(&cfg, root, Kind::Play, None, || Some(("ada".into(), true))).unwrap();
         assert_eq!(
             child_env(&child, "LARP_MFG_UNLOCKER"),
             (mult != "2x").then_some(cfg.launch.mfg_unlocker.as_os_str())
@@ -671,12 +724,12 @@ fn play_and_preparation_keep_dlss_frame_generation_ready_while_it_is_off() {
         fs::create_dir(root.join(dir)).unwrap();
         fs::write(root.join(dir).join(file), b"marker").unwrap();
     }
-    type Arch = fn() -> Option<String>;
-    let older: [Arch; 2] = [|| Some("turing".into()), || Some("ampere".into())];
+    type Arch = fn() -> Option<(String, bool)>;
+    let older: [Arch; 2] = [|| Some(("turing".into(), true)), || Some(("ampere".into(), true))];
     let others: [Arch; 4] = [
-        || Some("ada".into()),
-        || Some("blackwell".into()),
-        || Some("unknown".into()),
+        || Some(("ada".into(), true)),
+        || Some(("blackwell".into(), true)),
+        || Some(("unknown".into(), false)),
         || None,
     ];
     let unlocker = root.join("mfg").join("MFGUnlocker.dll");

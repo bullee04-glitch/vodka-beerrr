@@ -326,7 +326,11 @@ pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(C
         let outgoing = std::mem::replace(&mut config.active_profile, name);
         let profile = SettingsProfile {
             launch: config.launch.portable(),
-            settings: values.clone(),
+            settings: {
+                let mut portable = values.clone();
+                portable.remove("beer_rr");
+                portable
+            },
         };
         let kept = if outgoing != "Default" {
             outgoing
@@ -467,11 +471,12 @@ pub(crate) fn export(config: Config, path: &Path) -> Result<()> {
         "Choose a different name from launcher-config.json."
     );
     // Default too: F10 can change settings.ini while it stays selected.
-    let settings = if config.paths.data_dir.as_os_str().is_empty() {
+    let mut settings = if config.paths.data_dir.as_os_str().is_empty() {
         Values::new()
     } else {
         settings::load(&crate::config::data_dir(&config.paths.data_dir)?)?
     };
+    settings.remove("beer_rr");
     let mut json = serde_json::to_vec_pretty(&ProfileFile {
         name: config.active_profile,
         launch: config.launch.portable(),

@@ -1,6 +1,9 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Beer RR keeps Ray Reconstruction on. Turn it off to change this.": "Beer RR은 Ray Reconstruction을 켜 둡니다. 변경하려면 끄세요.",
+  "Beer RR uses DLSS upscaling. Turn it off to change this.": "Beer RR은 DLSS 업스케일링을 사용합니다. 변경하려면 끄세요.",
+  "Loading settings…": "설정 불러오는 중…",
   "Beer RR": "Beer RR",
   "Experimental raw reflections for DLSS Ray Reconstruction. Applies the next time you start the game.": "DLSS Ray Reconstruction용 실험적 원시 반사입니다. 다음 게임 시작 시 적용됩니다.",
   "Beer RR keeps Ray Reconstruction on.": "Beer RR을 사용하는 동안 Ray Reconstruction이 켜진 상태로 유지됩니다.",

@@ -5,7 +5,7 @@ import { clearTrimUndo } from '../../vram-fit'
 import { t } from '../../i18n'
 import { applyThemeToDocument, buildThemeForPreset, detectActivePreset, hasCustomTokenOverrides } from '../../palette'
 import { flushSettingWrites, saveConfig } from '../../persistence'
-import { isFieldModified, tx } from '../../render'
+import { beerRrActive, isFieldModified, tx } from '../../render'
 import { applyUiScale, readUiScale, writeUiScale } from '../../scale'
 import { state } from '../../state'
 import { views } from '../../views'
@@ -34,7 +34,7 @@ export function changedSettings(sections: Section[]): Set<string> {
         // Required install paths have no factory value. Optional overrides do.
         if (state.config.paths[key]) changed.add(key)
       } else if ((state.definitions.has(key) || Object.hasOwn(state.boot.defaultLaunch, key)) && isFieldModified(key)
-        && !(key === 'ray_reconstruction' && state.config.launch.beerRr)) {
+        && !((key === 'ray_reconstruction' || key === 'upscaler') && beerRrActive())) {
         changed.add(key)
       }
     }
@@ -71,8 +71,11 @@ function confirmSection(label: string): Promise<boolean> {
 export async function resetActiveSettingsTab(hooks: ResetHooks): Promise<void> {
   const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : [])
   const section = sections.find(item => item.id === state.settingsTab)!
+  const paths = state.config?.paths
+  if (section.id === 'graphics' && (!state.settingsLoaded || state.pendingPaths?.size)) return
   if (state.search.trim() || state.changedOnly || !await confirmSection(section.label)) return
   if (state.updateInstalling || state.tab !== 'Settings' || state.settingsTab !== section.id) return
+  if (section.id === 'graphics' && (!state.settingsLoaded || state.pendingPaths?.size || paths !== state.config.paths)) return
   if (section.id === 'keybinds') {
     state.capturingBind = null
     if (state.bindingsLoading) return
@@ -112,6 +115,9 @@ export async function resetActiveSettingsTab(hooks: ResetHooks): Promise<void> {
     if (section.id === 'controls' && state.bindingsState && Object.hasOwn(bindingDefaults, key)) {
       resetBinding(state.bindingsState, key)
       bindingsChanged = true
+    } else if (key === 'beerRr') {
+      state.values.beer_rr = 'off'
+      state.pendingSettingWrites.beer_rr = 'off'
     } else if (Object.hasOwn(state.boot.defaultLaunch, key)) {
       Object.assign(state.config.launch, { [key]: state.boot.defaultLaunch[key as keyof typeof state.boot.defaultLaunch] })
       launchChanged = true

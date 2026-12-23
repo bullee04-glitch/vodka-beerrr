@@ -1,5 +1,9 @@
 //! Launcher diagnostics use the runtime advisor's integer MiB model.
-use crate::{Config, hardware::Hardware, settings::Values};
+use crate::{
+    Config,
+    hardware::Hardware,
+    settings::{Values, beer_rr_requested},
+};
 use serde::Serialize;
 
 const VRAM_MODEL: &str = include_str!("../../src/vram-model.json");
@@ -44,6 +48,28 @@ fn gb(mib: i64) -> f32 {
     mib as f32 / 1024.0
 }
 
+pub(crate) fn beer_rr_rtx(hw: &Hardware) -> bool {
+    hw.vendor_id == Some(0x10de)
+        && hw
+            .gpu
+            .as_deref()
+            .is_some_and(|gpu| gpu.to_ascii_lowercase().contains("rtx"))
+}
+
+pub(crate) fn beer_rr_upscaler(values: &Values) -> bool {
+    matches!(
+        values.get("upscaler").map(String::as_str),
+        None | Some("default" | "dlss")
+    )
+}
+
+fn beer_rr_active(hw: &Hardware, config: &Config, values: &Values) -> bool {
+    !crate::platform::WRAPPED
+        && beer_rr_requested(config.launch.beer_rr, values)
+        && beer_rr_rtx(hw)
+        && beer_rr_upscaler(values)
+}
+
 fn measure(hw: &Hardware, config: &Config, values: &Values, observed: i64) -> ConfigFit {
     let opt = &config.launch;
     let output = match opt.resolution.as_str() {
@@ -54,8 +80,9 @@ fn measure(hw: &Hardware, config: &Config, values: &Values, observed: i64) -> Co
         ),
         other => other.into(),
     };
+    let beer_rr = beer_rr_active(hw, config, values);
     let mut s = vram::Settings::from_choices(&opt.console, &output, |key| {
-        if opt.beer_rr {
+        if beer_rr {
             match key {
                 "ray_reconstruction" => return "on".into(),
                 "upscaler" => return "dlss".into(),
@@ -225,7 +252,7 @@ fn evaluate(hw: &Hardware, config: &Config, settings: &Values, observed: i64) ->
         if !current.flagged_controls.contains(&key) {
             continue;
         }
-        if key == "ray_reconstruction" && config.launch.beer_rr {
+        if key == "ray_reconstruction" && beer_rr_active(hw, &next, &values) {
             continue;
         }
         if key == "texture_detail" && values.get(key).is_some_and(|v| v == value) {
@@ -277,6 +304,32 @@ mod tests {
             driver: None,
             driver_version: None,
             additional_adapters: vec![],
+        }
+    }
+
+    #[test]
+    fn beer_rr_only_budgets_the_override_when_eligible() {
+        let config = Config::default();
+        for (gpu, upscaler, eligible) in [
+            ("GeForce RTX 3070", "default", !crate::platform::WRAPPED),
+            ("GeForce RTX 3070", "fsr", false),
+            ("GeForce GTX 1660", "default", false),
+        ] {
+            let mut hw = adapter(gpu, 8.0);
+            hw.vendor_id = Some(0x10de);
+            let mut saved = Values::from([
+                ("upscaler".into(), upscaler.into()),
+                ("ray_reconstruction".into(), "off".into()),
+            ]);
+            let ordinary = evaluate_config_fit(&hw, &config, &saved);
+            saved.insert("beer_rr".into(), "on".into());
+            let requested = evaluate_config_fit(&hw, &config, &saved);
+            if eligible {
+                assert!(requested.segments.iter().any(|s| s.id == "ray_reconstruction"));
+                assert!(!requested.trim_actions.iter().any(|a| a.key == "ray_reconstruction"));
+            } else {
+                assert_eq!(requested, ordinary);
+            }
         }
     }
 

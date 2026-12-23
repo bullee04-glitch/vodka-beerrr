@@ -1,6 +1,9 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Beer RR keeps Ray Reconstruction on. Turn it off to change this.": "Beer RR garde Ray Reconstruction activé. Désactivez-le pour le modifier.",
+  "Beer RR uses DLSS upscaling. Turn it off to change this.": "Beer RR utilise la mise à l'échelle DLSS. Désactivez-le pour le modifier.",
+  "Loading settings…": "Chargement des réglages…",
   "Beer RR": "Beer RR",
   "Experimental raw reflections for DLSS Ray Reconstruction. Applies the next time you start the game.": "Reflets bruts expérimentaux pour DLSS Ray Reconstruction. S’applique au prochain lancement du jeu.",
   "Beer RR keeps Ray Reconstruction on.": "Beer RR maintient la reconstruction de rayons activée.",

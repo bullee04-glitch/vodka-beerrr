@@ -52,6 +52,9 @@ pub enum Target {
     Sharpener,
     /// DLSS Ray Reconstruction: 0 off, 1 on.
     RayReconstruction,
+    /// Beer RR (the raw reflection chain): 0 off, 1 on. Armed before the
+    /// title starts, so it is a next-start option.
+    BeerRr,
     /// DLSS 5 neural rendering on the finished picture
     /// (`larp_gpu::dlss::nr`, experimental): 0 off, 1 on.
     NeuralRendering,
@@ -161,6 +164,7 @@ impl Target {
             Target::UpscalerScale => None,
             Target::Sharpening => Some("0.2"),
             Target::RayReconstruction => Some("off"),
+            Target::BeerRr => Some("off"),
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
             Target::NeuralRenderingPasses => Some("1x"),
@@ -215,6 +219,7 @@ impl Target {
             | Target::Sharpening
             | Target::Sharpener
             | Target::RayReconstruction
+            | Target::BeerRr
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
             | Target::NeuralRenderingPasses
@@ -842,6 +847,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("LARP_RR"),
+    },
+    Setting {
+        key: "beer_rr",
+        page: Page::Picture,
+        label: "Beer RR",
+        about: "Experimental raw reflection chain for DLSS Ray Reconstruction. Arms before the title starts, so a change takes effect at the next start.",
+        target: Target::BeerRr,
+        choices: SWITCH,
+        when: When::Start("arming happens before the title starts"),
+        env: None,
     },
     Setting {
         key: "neural_rendering",
@@ -1567,6 +1582,20 @@ mod tests {
         assert_eq!(def.target.layer_default(), Some("launcher"));
         assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
         assert!(def.label.len() < 32 && lines(def.about, 74) <= 2);
+    }
+
+    #[test]
+    fn beer_rr_is_a_next_start_picture_switch() {
+        let def = SETTINGS.iter().find(|s| s.key == "beer_rr").unwrap();
+        assert_eq!(def.page, Page::Picture);
+        assert_eq!(def.target, Target::BeerRr);
+        assert_eq!(def.when, When::Start("arming happens before the title starts"));
+        assert_eq!(def.choices, SWITCH);
+        assert_eq!(def.env, None, "settings.ini only; the launcher's own toggle is separate");
+        assert_eq!(def.target.layer_default(), Some("off"));
+        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+        assert!(def.label.len() < 32 && lines(def.about, 74) <= 2, "{}", def.about);
+        assert_eq!(def.choices.iter().map(|c| c.text).collect::<Vec<_>>(), ["off", "on"]);
     }
 
     #[test]

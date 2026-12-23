@@ -1,4 +1,4 @@
-import { allowsNative, defaultUpscalerMode, outputSize } from './controls'
+import { allowsNative, beerRrRequested, defaultUpscalerMode, outputSize } from './controls'
 import type { Config, Hardware, LaunchOptions, Values } from './types'
 import m from './vram-model.json' with { type: 'json' }
 
@@ -38,13 +38,20 @@ export interface ConfigFit {
   observed?: VramObserved
 }
 
-function signatureFields(hw: Hardware | undefined, launch: LaunchOptions, v: Values) {
+export function beerRrBlocker(wrapped: boolean, hw: Hardware | undefined, upscaler = 'default'): string | undefined {
+  if (wrapped || (hw?.os && !/^windows\b/i.test(hw.os))) return 'Beer RR requires native Windows.'
+  if (hw?.vendorId !== 0x10de || !/rtx/i.test(hw.gpu ?? '')) return 'Beer RR requires a GeForce RTX card.'
+  if (upscaler !== 'default' && upscaler !== 'dlss') return 'Only when Upscaler is set to DLSS or Auto.'
+}
+
+function signatureFields(hw: Hardware | undefined, launch: LaunchOptions, v: Values, wrapped: boolean) {
+  const beerRr = beerRrRequested(launch.beerRr, v.beer_rr) && !beerRrBlocker(wrapped, hw, v.upscaler)
   return {
     console: launch.console, resolution: outputSize(launch.console, launch.resolution, hw, launch.ultrawide),
     dlssPreset: launch.dlssPreset, dlssInt8: launch.dlssInt8,
     streamBudget: launch.streamBudget ?? 0, cardBudget: launch.cardBudget ?? 0, keptMipsMb: launch.keptMipsMb ?? 0,
-    upscaler: launch.beerRr ? 'dlss' : v.upscaler ?? 'default', upscalerMode: v.upscaler_mode ?? 'default', scalingMode: v.scaling_mode ?? 'default',
-    rayReconstruction: launch.beerRr ? 'on' : v.ray_reconstruction ?? 'default',
+    upscaler: beerRr ? 'dlss' : v.upscaler ?? 'default', upscalerMode: v.upscaler_mode ?? 'default', scalingMode: v.scaling_mode ?? 'default',
+    rayReconstruction: beerRr ? 'on' : v.ray_reconstruction ?? 'default',
     frameGeneration: v.frame_generation ?? 'default',
     frameGenerator: v.frame_generator ?? 'default', textureDetail: v.texture_detail ?? 'default',
     frameWarp: v.frame_warp ?? 'default', neuralRendering: v.neural_rendering ?? 'default',
@@ -68,7 +75,7 @@ export function fitHardware(hw: Hardware | undefined) {
 
 export function fitSignature(hw: Hardware | undefined, config: Config, values: Values): string {
   return JSON.stringify([...fitHardware(hw),
-    signatureFields(hw, config.launch, { ...values, ...config.linux?.pins })])
+    signatureFields(hw, config.launch, { ...values, ...config.linux?.pins }, !!config.linux)])
 }
 
 const clamp = (value: number, low: number, high: number) => Math.max(low, Math.min(value, high))
@@ -93,7 +100,7 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
   let budget = observedBudget > 0 ? observedBudget : Math.max(0, total - reserve)
   if (launch.cardBudget && launch.cardBudget > 0) budget = Math.min(launch.cardBudget, budget)
   const tier = budget < m.split ? 0 : 1
-  const s = signatureFields(hw, launch, values)
+  const s = signatureFields(hw, launch, values, linux)
   const x = s.console === 'series-x'
   const nvidia = hw?.vendorId === 0x10de || ['turing', 'ampere', 'ada', 'blackwell'].includes(arch)
   const amd = hw?.vendorId === 0x1002 || arch.startsWith('rdna')
@@ -193,14 +200,15 @@ export function evaluateConfigFit(hw: Hardware | undefined, config: Config, sett
     && last.driverVersion && last.driverVersion === hw.driverVersion ? last : undefined
   const measureCurrent = () => measure(hw, launch, values, !!config.linux, observed?.medianBudgetMb ?? 0)
   const fit = measureCurrent()
-  if (observed && Object.entries(signatureFields(hw, launch, values)).every(([key, value]) =>
+  if (observed && Object.entries(signatureFields(hw, launch, values, !!config.linux)).every(([key, value]) =>
     (key === 'neuralRenderingPasses' ? observed.neuralRenderingPasses ?? '1x' : observed[key as keyof VramObserved]) === value)) fit.observed = observed
   let current = fit
   for (const [key, value] of trims) {
     if (current.verdict === 'fits') break
     if (current.verdict !== 'over' && key !== 'dlssInt8' && key !== 'dlssPreset') continue
     if (!current.flagged_controls.includes(key) || Object.hasOwn(config.linux?.pins ?? {}, key)) continue
-    if (key === 'ray_reconstruction' && launch.beerRr) continue
+    if (key === 'ray_reconstruction' && beerRrRequested(launch.beerRr, values.beer_rr)
+        && !beerRrBlocker(!!config.linux, hw, values.upscaler)) continue
     if (key === 'texture_detail' && values[key] === value) continue
     if (isLaunchTrim(key)) launch[key] = value
     else values[key] = value

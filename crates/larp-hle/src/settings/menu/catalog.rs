@@ -193,6 +193,9 @@ options! {
             .when(|v| v("upscaler") > 0.0 && v("upscaler_sharpening") > 0.0),
         "ray_reconstruction" => row("Ray Reconstruction",
             "Uses DLSS to clean up noise in ray-traced reflections and shadows. Uses more VRAM."),
+        "beer_rr" => row("Beer RR",
+            "Experimental raw reflection chain for Ray Reconstruction. Applies after a restart; it is armed before \
+             the game starts."),
     }
     SMOOTHNESS("Smoothness and response") {
         "frame_generation" => row("Frame generation",

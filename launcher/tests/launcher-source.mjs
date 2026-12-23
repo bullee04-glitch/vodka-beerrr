@@ -10,9 +10,15 @@ export const modules = readdirSync(root, { recursive: true })
   .map(path => ts.createSourceFile(path, readFileSync(new URL(path, root), 'utf8'), ts.ScriptTarget.Latest, true))
 export const statements = modules.flatMap(file => [...file.statements])
 
+// Effective graphics settings are shared by the renderer and the write handlers.
+const beerRrHelpers = ['beerRrRequested', 'beerRrBlocker', 'currentBeerRrBlocker', 'beerRrEnabled', 'beerRrActive'].map(name =>
+  statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name)
+    .getText().replace(/^export /, '')
+).join('\n')
+
 // The VM fixtures supply both mutable state and redraw callbacks on their global object.
 export function launcherScript(source) {
-  return ts.transpileModule('const state = globalThis, views = globalThis\n' + source, {
+  return ts.transpileModule(`const state = globalThis, views = globalThis\n${beerRrHelpers}\n${source}`, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
   }).outputText
 }

@@ -138,7 +138,11 @@ pub fn asked() -> bool {
 }
 
 pub(crate) fn ready() -> bool {
-    asked() && crate::dlss::rr_available() && !GIVEN_UP.load(Relaxed)
+    asked() && crate::dlss::rr_available() && !given_up()
+}
+
+pub(crate) fn given_up() -> bool {
+    GIVEN_UP.load(Relaxed)
 }
 
 pub(crate) fn broken() -> bool {
@@ -149,7 +153,7 @@ pub fn status() -> String {
     if !crate::dlss::rr_available() {
         return "Unavailable (NGX SuperSamplingDenoising missing; check bin/dlss/nvngx_dlssd.dll).".to_owned();
     }
-    if GIVEN_UP.load(Relaxed) {
+    if given_up() {
         return "Fell back to DLSS SR after driver refusals.".to_owned();
     }
     if !asked() {

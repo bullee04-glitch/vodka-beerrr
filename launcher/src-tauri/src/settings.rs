@@ -15,6 +15,14 @@ pub use title::{Page, SETTINGS};
 pub type Values = BTreeMap<String, String>;
 pub const DEFAULT: &str = "default";
 
+pub(crate) fn beer_rr_requested(launch_enabled: bool, settings: &Values) -> bool {
+    match settings.get("beer_rr").map(String::as_str) {
+        Some("on") => true,
+        Some("off") => false,
+        _ => launch_enabled,
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Definition {
@@ -350,6 +358,7 @@ pub(crate) fn apply_profile(text: &str, values: &Values) -> Result<String> {
         .map(|def| (def.key.to_owned(), DEFAULT.to_owned()))
         .collect();
     changes.extend(values.clone());
+    changes.remove("beer_rr");
     rewrite(text, &changes)
 }
 
@@ -358,13 +367,32 @@ pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
     save_with(&path, changes, |file| file.persist(&path))
 }
 
+pub(crate) fn migrate_beer_rr(data_dir: &Path) -> Result<()> {
+    let path = path(data_dir);
+    update_ini(&path, |text| {
+        if parse(text).contains_key("beer_rr") {
+            return Ok(text.to_owned());
+        }
+        rewrite(text, &Values::from([("beer_rr".into(), "on".into())]))
+    }, |file| file.persist(&path))?;
+    Ok(())
+}
+
 fn save_with(
     path: &Path,
     changes: &Values,
     persist: impl FnMut(tempfile::NamedTempFile) -> Result<fs::File, tempfile::PersistError>,
 ) -> Result<Values> {
+    update_ini(path, |text| rewrite(text, changes), persist)
+}
+
+fn update_ini(
+    path: &Path,
+    rewrite_current: impl Fn(&str) -> Result<String>,
+    persist: impl FnMut(tempfile::NamedTempFile) -> Result<fs::File, tempfile::PersistError>,
+) -> Result<Values> {
     let mut before = read_optional(path)?;
-    let mut after = rewrite(&before, changes)?;
+    let mut after = rewrite_current(&before)?;
     if before != after || !path.try_exists()? {
         let mut merges = 0;
         retry_persist(
@@ -380,7 +408,7 @@ fn save_with(
                 ensure!(merges < 4, "Settings keep changing. Please retry the save.");
                 merges += 1;
                 before = latest;
-                after = rewrite(&before, changes)?;
+                after = rewrite_current(&before)?;
                 *staged = stage_write(path, after.as_bytes())?;
             },
             persist,

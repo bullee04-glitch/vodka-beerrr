@@ -1,5 +1,8 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "Beer RR keeps Ray Reconstruction on. Turn it off to change this.": "Beer RR оставляет Ray Reconstruction включённым. Отключите его, чтобы изменить.",
+  "Beer RR uses DLSS upscaling. Turn it off to change this.": "Beer RR использует масштабирование DLSS. Отключите его, чтобы изменить.",
+  "Loading settings…": "Загрузка настроек…",
   "Beer RR": "Beer RR",
   "Experimental raw reflections for DLSS Ray Reconstruction. Applies the next time you start the game.": "Экспериментальные необработанные отражения для DLSS Ray Reconstruction. Применяется при следующем запуске игры.",
   "Beer RR keeps Ray Reconstruction on.": "При использовании Beer RR реконструкция лучей остаётся включённой.",

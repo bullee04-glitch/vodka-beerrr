@@ -1,4 +1,7 @@
 export default {
+  "Beer RR keeps Ray Reconstruction on. Turn it off to change this.": "Beer RR mantiene Ray Reconstruction activado. Desactívalo para cambiarlo.",
+  "Beer RR uses DLSS upscaling. Turn it off to change this.": "Beer RR usa el escalado DLSS. Desactívalo para cambiarlo.",
+  "Loading settings…": "Cargando ajustes…",
   "Beer RR": "Beer RR",
   "Experimental raw reflections for DLSS Ray Reconstruction. Applies the next time you start the game.": "Reflejos experimentales sin procesar para DLSS Ray Reconstruction. Se aplica la próxima vez que inicies el juego.",
   "Beer RR keeps Ray Reconstruction on.": "Beer RR mantiene activada la reconstrucción de rayos.",

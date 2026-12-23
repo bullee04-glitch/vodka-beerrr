@@ -106,6 +106,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
     "LARP_DSTORAGE_CACHE_GB",
+    "LARP_BEER_RR_DEFAULT",
 ];
 
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
@@ -133,7 +134,7 @@ pub(super) fn prepare_command_for_adapter(
     kind: Kind,
     warp: Option<&std::ffi::OsStr>,
 ) -> Result<Command> {
-    prepare_command_for_gpu(config, root, kind, warp, || Some("ampere".into()))
+    prepare_command_for_gpu(config, root, kind, warp, || Some(("ampere".into(), true)))
 }
 
 #[cfg(all(windows, test))]
@@ -142,7 +143,7 @@ pub(super) fn prepare_command_for_gpu(
     root: &Path,
     kind: Kind,
     warp: Option<&std::ffi::OsStr>,
-    nvidia_arch: fn() -> Option<String>,
+    nvidia: fn() -> Option<(String, bool)>,
 ) -> Result<Command> {
     build_for_adapter(
         &LaunchContext,
@@ -153,7 +154,7 @@ pub(super) fn prepare_command_for_gpu(
         LaunchAdapter {
             warp,
             display: None,
-            nvidia_arch,
+            nvidia,
         },
     )
 }
@@ -194,9 +195,12 @@ pub(super) fn build(
         LaunchAdapter {
             warp,
             display,
-            nvidia_arch: || {
+            nvidia: || {
                 let hw = crate::hardware::detect();
-                (hw.vendor_id == Some(0x10de)).then_some(hw.arch)
+                (hw.vendor_id == Some(0x10de)).then(|| {
+                    let rtx = crate::budget::beer_rr_rtx(&hw);
+                    (hw.arch, rtx)
+                })
             },
         },
     )
@@ -205,7 +209,7 @@ pub(super) fn build(
 struct LaunchAdapter<'a> {
     warp: Option<&'a std::ffi::OsStr>,
     display: Option<(u32, u32)>,
-    nvidia_arch: fn() -> Option<String>,
+    nvidia: fn() -> Option<(String, bool)>,
 }
 
 fn build_for_adapter(
@@ -219,7 +223,7 @@ fn build_for_adapter(
     let LaunchAdapter {
         warp,
         display,
-        nvidia_arch,
+        nvidia,
     } = adapter;
     let paths = &config.paths;
     config::validate_runner_target(&paths.larp_exe)?;
@@ -376,13 +380,20 @@ fn build_for_adapter(
         Values::new()
     };
     let choice = FrameGenChoice::resolve(|key| ctx.inherited(key), &saved_settings);
-    if kind == Kind::Play && launch.beer_rr {
-        anyhow::ensure!(!crate::platform::WRAPPED, "Beer RR requires native Windows.");
-        anyhow::ensure!((adapter.nvidia_arch)().is_some(), "Beer RR requires a GeForce RTX card.");
-        let upscaler = saved_settings.get("upscaler").map(String::as_str).unwrap_or(DEFAULT);
+    // F10 and Graphics share the INI choice. Keep the old launcher flag as
+    // the default for installs that have not saved an explicit choice yet.
+    if kind == Kind::Play {
+        child.env("LARP_BEER_RR_DEFAULT", if launch.beer_rr { "1" } else { "0" });
+    }
+    let mut detected_nvidia = None;
+    if kind == Kind::Play && settings::beer_rr_requested(launch.beer_rr, &saved_settings) {
+        let recovery = "Turn off Beer RR in Settings → Graphics to play without it.";
+        anyhow::ensure!(!crate::platform::WRAPPED, "Beer RR requires native Windows. {recovery}");
+        detected_nvidia = nvidia().filter(|(_, rtx)| *rtx);
+        anyhow::ensure!(detected_nvidia.is_some(), "Beer RR requires a GeForce RTX card. {recovery}");
         anyhow::ensure!(
-            matches!(upscaler, DEFAULT | "dlss"),
-            "Beer RR requires Upscaler to be set to DLSS or Auto."
+            crate::budget::beer_rr_upscaler(&saved_settings),
+            "Beer RR requires Upscaler to be set to DLSS or Auto. {recovery}"
         );
         // The boot-only mode keeps its dependencies fixed in F10 without
         // replacing the player's saved Ray Reconstruction or upscaler choices.
@@ -398,7 +409,9 @@ fn build_for_adapter(
     {
         child.env("LARP_XESS_FG", rate.to_string());
     }
-    let runtime = dlss_fg_runtime(launch, streamline_dir.is_some(), choice, nvidia_arch);
+    let runtime = dlss_fg_runtime(launch, streamline_dir.is_some(), choice, || {
+        detected_nvidia.or_else(nvidia).map(|(arch, _)| arch)
+    });
     let mfg = match resolve_mfg_unlocker(root, &paths.game_dir, launch, runtime) {
         Ok(path) => path,
         // A stale optional DLL path must not block offline preparation, or

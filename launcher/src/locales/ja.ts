@@ -1,6 +1,9 @@
 // Full Japanese (ja) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Beer RR keeps Ray Reconstruction on. Turn it off to change this.": "Beer RR は Ray Reconstruction をオンのままにします。変更するにはオフにしてください。",
+  "Beer RR uses DLSS upscaling. Turn it off to change this.": "Beer RR は DLSS アップスケーリングを使用します。変更するにはオフにしてください。",
+  "Loading settings…": "設定を読み込み中…",
   "Beer RR": "Beer RR",
   "Experimental raw reflections for DLSS Ray Reconstruction. Applies the next time you start the game.": "DLSS Ray Reconstruction 向けの実験的な未処理の反射です。次回のゲーム起動時に適用されます。",
   "Beer RR keeps Ray Reconstruction on.": "Beer RR の使用中は Ray Reconstruction がオンに固定されます。",

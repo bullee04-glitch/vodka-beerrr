@@ -1112,7 +1112,7 @@ struct Context {
     rr_feature: Mutex<FeatureSlot>,
     dispatches: AtomicU64,
     // Publish the output and both clocks as a single snapshot.
-    last_rr: Mutex<Option<RrPicture>>,
+    last_rr: Mutex<RrPictures>,
     /// When the last evaluate was recorded, for the pause reset.
     last_dispatch_us: AtomicU64,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
@@ -1352,7 +1352,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         feature: Mutex::default(),
         rr_feature: Mutex::default(),
         dispatches: AtomicU64::new(0),
-        last_rr: Mutex::new(None),
+        last_rr: Mutex::new(RrPictures::default()),
         last_dispatch_us: AtomicU64::new(0),
         fsr,
         xess,
@@ -1761,7 +1761,7 @@ fn sr_override(value: &str) -> Option<bool> {
     }
 }
 
-/// Dispatch limit for a brief RR miss while SR is released (0 disables).
+/// Dispatch limit for a brief RR miss (0 disables).
 /// A separate two-present limit applies even with a larger override.
 fn rr_hold_frames() -> u32 {
     static FRAMES: OnceLock<u32> = OnceLock::new();
@@ -1769,10 +1769,7 @@ fn rr_hold_frames() -> u32 {
         std::env::var("LARP_RR_HOLD_FRAMES")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            // LMB evaluates every dispatch. Holding the last picture across a
-            // miss is Vodka's own smoothing and reads as blur in motion, so
-            // Beer RR keeps LMB's behaviour unless asked otherwise.
-            .unwrap_or(if crate::rrraw::beer_boot() { 0 } else { 8 })
+            .unwrap_or(8)
             .min(60)
     })
 }
@@ -1784,14 +1781,39 @@ struct RrPicture {
     dispatch: u64,
     last_rr_present: u64,
     output: usize,
+    boot_generation: Option<u64>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct RrPictures {
+    last: Option<RrPicture>,
+    earliest_holdable_dispatch: u64,
+}
+
+impl RrPictures {
+    fn cut(&mut self, dispatch: u64) {
+        self.earliest_holdable_dispatch = self.earliest_holdable_dispatch.max(dispatch);
+    }
+
+    fn record(&mut self, picture: RrPicture) {
+        if self.last.is_none_or(|last| last.dispatch < picture.dispatch) {
+            self.last = Some(picture);
+        }
+    }
+
+    fn holdable(self, boot_generation: Option<u64>) -> Option<RrPicture> {
+        self.last.filter(|last| {
+            last.dispatch >= self.earliest_holdable_dispatch
+                && last.boot_generation == boot_generation
+        })
+    }
 }
 
 impl RrPicture {
-    fn can_hold(self, hold: u64, dispatch: u64, present: u64, output: usize, rr_ready: bool, sr_resident: bool) -> bool {
+    fn can_hold(self, hold: u64, dispatch: u64, present: u64, output: usize, prefer_hold: bool) -> bool {
         // A loading screen can present hundreds of frames without a single
         // upscale dispatch. Never extend either window on a held picture.
-        rr_ready
-            && !sr_resident
+        prefer_hold
             && output == self.output
             && dispatch.checked_sub(self.dispatch).is_some_and(|gap| (1..=hold).contains(&gap))
             && present.checked_sub(self.last_rr_present).is_some_and(|gap| gap <= 2)
@@ -1981,6 +2003,9 @@ fn evaluate_with_history(
     reset: bool,
     evaluate: impl FnOnce(bool) -> u32,
 ) -> Result<bool, u32> {
+    // A held picture does not advance NGX. The resumed dispatch supplies the
+    // title's current jitter and motion to the previous title frame, not
+    // motion composed back to NGX's last evaluated frame. Reset across gaps.
     let reset = reset || last_evaluated.load(Relaxed).checked_add(1) != Some(dispatch);
     let result = evaluate(reset);
     if succeeded(result) {
@@ -2449,14 +2474,26 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
         .and_then(|_| crate::rrraw::guides::surfaces::capture_key());
     let raw_route = boot_raw.is_some() || raw_eval.raw;
     // A long gap (menu, loading) restarts RR history (larp-more-better v0.8.1).
-    let reset = reset || raw_eval.reset || raw_reset || pause(&ctx.last_dispatch_us, crate::host::now_us());
+    let title_reset = reset;
+    let beer = crate::rrraw::beer_boot();
+    // Sample Beer pauses even when raw bookkeeping already requested an NGX
+    // reset, so it cannot hide a genuine pause behind a missed evaluate.
+    let paused = (beer || !(title_reset || raw_eval.reset || raw_reset))
+        && pause(&ctx.last_dispatch_us, crate::host::now_us());
+    let hard_reset = title_reset || paused;
+    let reset = hard_reset || raw_eval.reset || raw_reset;
     let mut rr_ran = false;
     let mut rr_hit = false;
     let mut evaluated_reset = None;
     let mut ran = false;
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed) + 1;
-    if reset {
+    if beer && hard_reset {
+        ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner()).cut(dispatch);
+    }
+    // A Beer miss can request another NGX reset without a scene cut. Keep
+    // usable guide bindings in that case so the next RR attempt can recover.
+    if hard_reset || (!beer && reset) {
         // The dispatch's frame, not the live one: a deferred evaluate replays
         // after later presents.
         crate::rr::gbuffer::camera_cut(crate::dlssfg::TitleFrameInputs::app_frame_now());
@@ -2536,8 +2573,10 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
         let combining = masks.is_some();
         // The raw path runs only the mask part of the conversion, keeping
         // LMB's combined bias mask (reactive + transparency + firefly) and
-        // its sanitized InColor.
-        let (combined, sanitized) = if boot_raw.is_some() {
+        // its sanitized InColor. Without a title mask there is nothing to
+        // combine, and the raw path keeps the title's own mask and colour:
+        // the mask-only dispatch alone removed the device at startup.
+        let (combined, sanitized) = if boot_raw.is_some() && combining {
             crate::rr::record_mask_only(list, render, color_res.as_ref(), masks.clone().unwrap_or_default())
         } else {
             (None, None)
@@ -2664,10 +2703,11 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                 evaluated_reset = result.map_err(crate::rr::eval_failed).ok();
                 rr_ran = evaluated_reset.is_some();
                 if evaluated_reset.is_some() {
-                    *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner()) = Some(RrPicture {
+                    ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner()).record(RrPicture {
                         dispatch,
                         last_rr_present: crate::dlssfg::TitleFrameInputs::app_frame_now(),
                         output: out as usize,
+                        boot_generation: boot_raw.map(|frame| frame.generation),
                     });
                     let keep = keep_sr_with_rr();
                     if keep != Some(true) && release_idle(&ctx.feature, |idle| {
@@ -2705,10 +2745,14 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
 
         if evaluated_reset.is_none() {
             let last_rr = *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(last) = last_rr {
+            let boot_generation = boot_raw.map(|_| crate::rrraw::state::boot_generation());
+            if let Some(last) = last_rr.holdable(boot_generation) {
                 let sr_resident = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).feature.is_some();
                 let present = crate::dlssfg::TitleFrameInputs::app_frame_now();
-                if last.can_hold(u64::from(rr_hold_frames()), dispatch, present, out as usize, crate::rr::ready(), sr_resident) {
+                // Keep the Beer RR picture through brief misses even when SR is
+                // resident. SR would show the undenoised title input.
+                let prefer_hold = crate::rr::ready() && (beer || !sr_resident);
+                if last.can_hold(u64::from(rr_hold_frames()), dispatch, present, out as usize, prefer_hold) {
                     let held = RR_HELD.fetch_add(1, Relaxed) + 1;
                     if held <= 5 || held.is_multiple_of(100) {
                         tracing::info!(
@@ -2722,9 +2766,9 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                 }
             }
             // A brief hold has first refusal. For longer menu gaps write a
-            // fresh picture into the same target as NGX, keeping RR history
-            // untouched and sharing sharpening and frame generation below.
-            if last_rr.is_some() && crate::rr::menu_frame()
+            // fresh picture into the same target as NGX, sharing sharpening
+            // and frame generation below.
+            if last_rr.last.is_some() && crate::rr::menu_frame()
                 && ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).feature.is_none()
                 && let Some(color) = color_res.as_ref()
             {
@@ -3676,17 +3720,47 @@ mod tests {
 
     #[test]
     fn rr_miss_hold_only_takes_short_misses_while_sr_is_released() {
-        let last = super::RrPicture { dispatch: 100, last_rr_present: 200, output: 1 };
-        assert!(last.can_hold(8, 101, 201, 1, true, false));
-        assert!(last.can_hold(8, 102, 202, 1, true, false));
-        assert!(!last.can_hold(8, 103, 203, 1, true, false));
+        let last = super::RrPicture { dispatch: 100, last_rr_present: 200, output: 1, boot_generation: None };
+        assert!(last.can_hold(8, 101, 201, 1, true));
+        assert!(last.can_hold(8, 102, 202, 1, true));
+        assert!(!last.can_hold(8, 103, 203, 1, true));
         // The next dispatch after 210 black/2D presents is still only one dispatch later.
-        assert!(!last.can_hold(60, 101, 410, 1, true, false));
-        assert!(!last.can_hold(8, 109, 201, 1, true, false));
-        assert!(!last.can_hold(8, 101, 201, 2, true, false));
-        assert!(!last.can_hold(8, 101, 201, 1, true, true));
-        assert!(!last.can_hold(0, 101, 201, 1, true, false));
-        assert!(!last.can_hold(8, 101, 201, 1, false, false));
-        assert!(!last.can_hold(8, 101, 199, 1, true, false));
+        assert!(!last.can_hold(60, 101, 410, 1, true));
+        assert!(!last.can_hold(8, 109, 201, 1, true));
+        assert!(!last.can_hold(8, 101, 201, 2, true));
+        assert!(!last.can_hold(0, 101, 201, 1, true));
+        assert!(!last.can_hold(8, 101, 201, 1, false));
+        assert!(!last.can_hold(8, 101, 199, 1, true));
+    }
+
+    #[test]
+    fn beer_hold_rejects_pre_cut_pictures_even_on_the_same_output() {
+        use super::{RrPicture, RrPictures};
+
+        let mut pictures = RrPictures::default();
+        let first = RrPicture { dispatch: 100, last_rr_present: 200, output: 1, boot_generation: Some(3) };
+        pictures.record(first);
+        // Raw miss bookkeeping leaves the boot generation and cut boundary
+        // alone, so a second short miss can still reuse the picture.
+        assert!(pictures.holdable(Some(3)).unwrap().can_hold(8, 102, 202, 1, true));
+        assert!(pictures.holdable(Some(4)).is_none(), "a target reset starts a new generation");
+
+        pictures.cut(102);
+        assert!(pictures.holdable(Some(3)).is_none(), "no hold on the cut");
+        pictures.record(RrPicture { dispatch: 101, ..first });
+        assert!(pictures.holdable(Some(3)).is_none(), "a late pre-cut success cannot re-enable holds");
+        pictures.record(RrPicture { dispatch: 102, last_rr_present: 202, ..first });
+        assert!(pictures.holdable(Some(3)).unwrap().can_hold(8, 103, 203, 1, true));
+    }
+
+    #[test]
+    fn held_rr_picture_does_not_advance_ngx_history() {
+        use super::{AtomicU64, Relaxed, evaluate_with_history};
+
+        let last_evaluated = AtomicU64::new(100);
+        // Dispatches 101 and 102 held the picture without evaluating NGX.
+        assert_eq!(evaluate_with_history(&last_evaluated, 103, false, |_| 1), Ok(true));
+        assert_eq!(last_evaluated.load(Relaxed), 103);
+        assert_eq!(evaluate_with_history(&last_evaluated, 104, false, |_| 1), Ok(false));
     }
 }

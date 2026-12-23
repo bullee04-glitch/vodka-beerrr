@@ -339,7 +339,9 @@ impl Config {
         let data = &self.paths.data_dir;
         let customized = self.launch.portable() != LaunchOptions::default()
             || (!data.as_os_str().is_empty()
-                && settings::load(data).map_or(true, |values| !values.is_empty()));
+                && settings::load(data).map_or(true, |values| {
+                    values.keys().any(|key| key != "beer_rr")
+                }));
         if customized {
             self.active_profile = (1..)
                 .map(|index| format!("Profile {index}"))
@@ -545,7 +547,21 @@ impl Config {
                     );
                     dirty = true;
                 }
-                if (migrated || dirty) && let Err(error) = config.save(base) {
+                // Import the old launcher-only opt-in once. An explicit F10
+                // choice wins, including Off. Retire the fallback only after
+                // the INI is authoritative.
+                let mut retire_beer_rr = false;
+                if config.launch.beer_rr {
+                    match data_dir(&config.paths.data_dir).and_then(|dir| settings::migrate_beer_rr(&dir)) {
+                        Ok(()) => {
+                            config.launch.beer_rr = false;
+                            retire_beer_rr = true;
+                        }
+                        Err(error) => eprintln!("Could not migrate Beer RR to settings.ini: {error:#}"),
+                    }
+                }
+                if (migrated || dirty || retire_beer_rr) && let Err(error) = config.save(base) {
+                    config.launch.beer_rr |= retire_beer_rr;
                     eprintln!("Could not save repaired launcher config: {error:#}");
                 }
                 Ok(config)
@@ -907,6 +923,37 @@ fn migrate_core_for_build(paths: &mut Paths, beside: Option<&Path>, build: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_beer_rr_migrates_once_and_respects_an_explicit_f10_choice() {
+        for existing in [None, Some("on"), Some("off")] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path();
+            let mut config = Config::initial(base);
+            config.paths.data_dir = base.join("data");
+            config.launch.beer_rr = true;
+            if let Some(value) = existing {
+                settings::save(&config.paths.data_dir, &settings::Values::from([
+                    ("beer_rr".into(), value.into()),
+                ])).unwrap();
+            }
+            config.save(base).unwrap();
+
+            let migrated = Config::load(base).unwrap();
+            assert!(!migrated.launch.beer_rr);
+            assert_eq!(migrated.active_profile, "Default");
+            assert_eq!(
+                settings::load(&migrated.paths.data_dir).unwrap()["beer_rr"],
+                existing.unwrap_or("on"),
+            );
+            settings::save(&migrated.paths.data_dir, &settings::Values::from([
+                ("beer_rr".into(), "off".into()),
+            ])).unwrap();
+            std::fs::remove_file(settings::path(&migrated.paths.data_dir)).unwrap();
+            assert!(!Config::load(base).unwrap().launch.beer_rr);
+            assert!(settings::load(&migrated.paths.data_dir).unwrap().is_empty());
+        }
+    }
 
     #[test]
     fn legacy_rain_fix_migrates_once_before_profile_detection() {

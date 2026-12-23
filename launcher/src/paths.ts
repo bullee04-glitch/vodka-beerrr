@@ -149,10 +149,14 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
       state.bindingsLoading = false
       state.capturingBind = null
     }
-    if (reloadBindings && key !== 'gameDir') invalidateBindings()
+    if (reloadBindings && key === 'bindings') invalidateBindings()
     if (key === 'mfgUnlocker') state.config.launch.mfgUnlocker = value
-    else if (!edit && key !== 'larpExe' && key !== 'gameDir') state.config.paths[key] = value
+    else if (!edit && key !== 'larpExe' && key !== 'gameDir' && key !== 'dataDir') state.config.paths[key] = value
+    const label = key === 'mfgUnlocker' ? t('Custom MFG DLL') : pathFields.find(f => f.key === key)?.label
     if (key === 'dataDir') {
+      await saveConfig(label, { key, value, previous })
+      if (state.config.paths.dataDir !== value) return false
+      if (reloadBindings) invalidateBindings()
       state.saveSourcesRequest++
       state.saveSources = null
       if (state.tab === 'Saves') {
@@ -166,7 +170,6 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
     }
     syncInput(value)
     setNotice()
-    const label = key === 'mfgUnlocker' ? t('Custom MFG DLL') : pathFields.find(f => f.key === key)?.label
     if (edit) {
       const done = saveConfig(label, { key: 'cacheDir', value })
       state.cacheWrite = { value, done }
@@ -179,16 +182,14 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
     } else if (key === 'larpExe' || key === 'gameDir') {
       await saveConfig(label, { key, value, gameFile })
       if (key === 'gameDir') invalidateBindings()
-    } else await saveConfig(label)
+    } else if (key !== 'dataDir') await saveConfig(label)
     saved = true
     if (edit && (edit !== state.cacheEdit || revision !== state.updateRevision)) return false
 
     if (key === 'dataDir') {
-      state.settingsRequest++
-      state.settingsLoaded = false
-      state.vramObserved = undefined
-      state.values = {}
+      await state.configQueue
       await refreshSettings()
+      if (state.config.paths.dataDir !== value) return false
       if (previous) {
         setNotice(t('Data folder changed. Your saves remain in "{0}". Open Saves to import them here.', previous))
       }
@@ -211,6 +212,7 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
   } catch (error) {
     if (edit && (edit !== state.cacheEdit || revision !== state.updateRevision)) return false
     if (edit && !saved) syncInput(edit.value = state.config.paths.cacheDir)
+    else if (key === 'dataDir') syncInput(state.config.paths.dataDir)
     else if (!edit && (key === 'mfgUnlocker' ? state.config.launch.mfgUnlocker : state.config.paths[key]) === previous) syncInput(previous)
     setNotice(error, true)
     return false

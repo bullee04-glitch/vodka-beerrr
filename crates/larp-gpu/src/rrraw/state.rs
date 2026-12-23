@@ -788,6 +788,7 @@ struct BeerWork {
     completed: BeerPasses,
     hit: bool,
     reconstructed: bool,
+    submitted_evaluate: bool,
     stamp: Option<bool>,
     stamp_logged: Option<(bool, bool, u32, u32)>,
     pending_reports: usize,
@@ -903,7 +904,8 @@ impl Beer {
         self.frames.retain(|work| work.frame.sequence.saturating_add(64) >= sequence);
         self.frames.push_back(BeerWork {
             frame, recorded: BeerPasses::default(), completed: BeerPasses::default(),
-            hit: false, reconstructed: false, stamp: None, stamp_logged: None, pending_reports: 0, failure: None,
+            hit: false, reconstructed: false, submitted_evaluate: false,
+            stamp: None, stamp_logged: None, pending_reports: 0, failure: None,
         });
         frame
     }
@@ -943,6 +945,14 @@ impl Beer {
 
     fn work(&mut self, frame: BootFrame) -> Option<&mut BeerWork> {
         self.frames.iter_mut().find(|work| work.frame == frame)
+    }
+
+    fn latest_outcome(&self) -> Option<bool> {
+        self.frames.iter()
+            .filter(|work| work.frame.generation == self.generation
+                && (work.submitted_evaluate || work.failure.is_some()))
+            .max_by_key(|work| work.frame.sequence)
+            .map(|work| work.evaluated())
     }
 }
 
@@ -1037,6 +1047,7 @@ pub(crate) fn boot_evaluated(frame: BootFrame, hit: bool, reconstructed: bool, s
     if let Some(work) = beer.work(frame) {
         work.hit = hit;
         work.reconstructed = reconstructed;
+        work.submitted_evaluate = submitted;
     }
     if !(hit && reconstructed) && frame.generation == beer.generation {
         beer.reset_pending = true;
@@ -1960,6 +1971,9 @@ static TAINT_SHOWN: Mutex<Option<Taint>> = Mutex::new(None);
 static ARM_BITS: AtomicU32 = AtomicU32::new(0);
 static ARM_DECIDED: AtomicBool = AtomicBool::new(false);
 static BEER_BOOT: AtomicBool = AtomicBool::new(false);
+/// The settings file asked for Beer RR at this start (`larp_hle` sets it
+/// from `beer_rr` before the title starts).
+static BEER_FROM_SETTINGS: AtomicBool = AtomicBool::new(false);
 
 const WANTED_FROM_BOOT: u8 = 0;
 const WANTED_OFF: u8 = 1;
@@ -2030,9 +2044,25 @@ fn sibling_line(hash: u64, keep: u16, result: SiblingResult) -> String {
     }
 }
 
-/// Whether `LARP_RR_RAW` asks for an armed boot (`1` or `arm`).
+/// Whether `LARP_RR_RAW` asks for an armed boot (`1` or `arm`), or the
+/// settings file asked for Beer RR at this start.
 pub fn requested() -> bool {
-    mode() != Mode::Off
+    requested_for(mode(), beer_asked_by_settings())
+}
+
+fn requested_for(mode: Mode, beer: bool) -> bool {
+    mode != Mode::Off || beer
+}
+
+/// The settings file's Beer RR choice for this start. `larp_hle` calls it
+/// with `beer_rr`'s value before the title starts (also when it is off).
+pub fn ask_beer_from_settings(on: bool) {
+    BEER_FROM_SETTINGS.store(on, Relaxed);
+}
+
+/// Whether the settings file asked for Beer RR at this start.
+pub fn beer_asked_by_settings() -> bool {
+    BEER_FROM_SETTINGS.load(Relaxed)
 }
 
 /// Whether this boot is armed: the flag asked for it and the title-state report was complete.
@@ -2080,6 +2110,30 @@ pub fn beer_boot() -> bool {
     BEER_BOOT.load(Relaxed)
 }
 
+/// Settings-panel status. Arming the title does not mean a Beer evaluate has run.
+pub fn beer_status() -> &'static str {
+    if beer_boot() {
+        if crate::rr::given_up() {
+            return "Beer RR stopped after repeated driver refusals; falling back to DLSS Super Resolution.";
+        }
+        return match beer().latest_outcome() {
+            Some(true) => "Beer RR is running.",
+            Some(false) => "Beer RR could not reconstruct the latest attempted frame.",
+            None => "Beer RR is armed; waiting for an evaluate.",
+        };
+    }
+
+    if ARM_DECIDED.load(Relaxed) {
+        let report = ArmReport::from_bits(ARM_BITS.load(Relaxed));
+        if beer_asked_by_settings() || report.title == TitleMode::Beer {
+            return "Beer RR did not arm at startup. See LARP_RR_RAW_ARM in the log.";
+        }
+    } else if beer_asked_by_settings() {
+        return "Beer RR was requested; waiting for startup checks.";
+    }
+    ""
+}
+
 /// The boot arm status in the `LARP_RR_RAW_ARM` log format: a pre-arm
 /// snapshot for the boot log (`arm` logs the authoritative line when the
 /// title-state owner reports). `reason` is `not_asked` when the flag is
@@ -2114,10 +2168,14 @@ pub fn issue_token(title_frame: u32) -> bool {
 }
 
 fn wanted_at_boot(mode: Mode, title: TitleMode) -> bool {
+    wanted_at_boot_for(mode, title, beer_asked_by_settings())
+}
+
+fn wanted_at_boot_for(mode: Mode, title: TitleMode, beer: bool) -> bool {
     match title {
         TitleMode::Hooks => mode == Mode::Wanted,
         TitleMode::Full => false,
-        TitleMode::Beer => mode != Mode::Off,
+        TitleMode::Beer => mode != Mode::Off || beer,
     }
 }
 
@@ -2658,6 +2716,30 @@ pub fn present_row() -> Option<Row> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beer_status_tracks_the_latest_attempt_in_the_current_generation() {
+        let mut beer = Beer::new();
+        let first = beer.frame(10, Knobs::BOOT);
+        assert_eq!(beer.latest_outcome(), None);
+
+        let work = beer.work(first).unwrap();
+        work.submitted_evaluate = true;
+        work.hit = true;
+        work.reconstructed = true;
+        assert_eq!(beer.latest_outcome(), Some(true));
+
+        let next = beer.frame(11, Knobs::BOOT);
+        assert_eq!(beer.latest_outcome(), Some(true), "a pending frame is not a refusal");
+        beer.work(next).unwrap().failure = Some(Taint::Refused("no scene depth"));
+        assert_eq!(beer.latest_outcome(), Some(false));
+
+        beer.generation += 1;
+        let next = beer.frame(12, Knobs::BOOT);
+        assert_eq!(beer.latest_outcome(), None);
+        beer.work(next).unwrap().submitted_evaluate = true;
+        assert_eq!(beer.latest_outcome(), Some(false), "an unsuccessful evaluate is not pending");
+    }
 
     #[test]
     fn cull_has_its_own_role_but_keeps_the_sibling_bit() {
@@ -4665,6 +4747,19 @@ mod tests {
             assert!(!wanted_at_boot(mode, TitleMode::Full), "{mode:?}: a full title replacement is never asked");
             assert_eq!(wanted_at_boot(mode, TitleMode::Beer), mode != Mode::Off, "{mode:?}: a held title is asked on every armed boot");
         }
+    }
+
+    #[test]
+    fn rr_raw_beer_from_the_settings_file_asks_without_an_environment_flag() {
+        assert!(!requested_for(Mode::Off, false));
+        assert!(requested_for(Mode::Off, true));
+        assert!(requested_for(Mode::Arm, false));
+        assert!(wanted_at_boot_for(Mode::Off, TitleMode::Beer, true));
+        assert!(!wanted_at_boot_for(Mode::Off, TitleMode::Beer, false));
+        // The settings beer choice never turns another title mode on.
+        assert!(!wanted_at_boot_for(Mode::Off, TitleMode::Hooks, true));
+        assert!(!wanted_at_boot_for(Mode::Off, TitleMode::Full, true));
+        assert!(wanted_at_boot_for(Mode::Wanted, TitleMode::Hooks, false));
     }
 
     #[test]

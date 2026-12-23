@@ -1,6 +1,9 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "Beer RR keeps Ray Reconstruction on. Turn it off to change this.": "Beer RR 會保持 Ray Reconstruction 開啟。關閉它即可變更。",
+  "Beer RR uses DLSS upscaling. Turn it off to change this.": "Beer RR 使用 DLSS 升頻。關閉它即可變更。",
+  "Loading settings…": "正在載入設定…",
   "Beer RR": "Beer RR",
   "Experimental raw reflections for DLSS Ray Reconstruction. Applies the next time you start the game.": "為 DLSS 光線重建提供實驗性的原始反射。下次啟動遊戲時生效。",
   "Beer RR keeps Ray Reconstruction on.": "Beer RR 會保持光線重建開啟。",

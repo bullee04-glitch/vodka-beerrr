@@ -1,5 +1,10 @@
 import type { Definition, Hardware, LaunchOptions, PathCheckState, Paths, ProcessKind, SettingsTab } from './types'
 
+export function beerRrRequested(launchEnabled: boolean | undefined, saved: string | undefined): boolean {
+  if (saved === 'on' || saved === 'off') return saved === 'on'
+  return launchEnabled === true
+}
+
 const requiredPaths: Record<ProcessKind, (keyof Paths)[]> = {
   play: ['gameDir', 'larpExe', 'dataDir', 'cacheDir'],
   shaders: ['gameDir', 'larpExe', 'cacheDir'],

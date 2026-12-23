@@ -10,7 +10,7 @@ import { setNotice, updateSyncPill } from '../feedback'
 import { t } from '../i18n'
 import { saveConfig, saveTitleSetting } from '../persistence'
 import {
-  el, focusPath, formatChoiceLabel, formatSliderReadout, launchChoiceLabel, neuralRenderingWarning,
+  beerRrActive, el, focusPath, formatChoiceLabel, formatSliderReadout, launchChoiceLabel, neuralRenderingWarning,
   replaceContent, runtimeNote, selectedFrameGenProvider, settingValue, tx,
 } from '../render'
 import { state } from '../state'
@@ -63,9 +63,6 @@ function refreshSettingsViewPreservingFocus(): void {
 // unlocker opt-out alone when the player changes unrelated settings. Off, FSR
 // and XeSS need no provider and keep the choice for the next switch to DLSS.
 function saveSegmentedSetting(key: string, value: string): void {
-  // Beer RR fixes Ray Reconstruction on; its saved choice comes back when
-  // Beer RR is turned off, so no reset or shortcut may clear it meanwhile.
-  if (key === 'ray_reconstruction' && state.config.launch.beerRr) return
   saveTitleSetting(key, value)
   if (key !== 'frame_generation' && key !== 'frame_generator') return
   if (state.hardwarePending || !state.hardware || state.hardware.arch === 'unknown') return
@@ -78,6 +75,12 @@ function saveSegmentedSetting(key: string, value: string): void {
 }
 
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
+  if (key === 'beerRr' && typeof value === 'boolean') {
+    if (!state.settingsLoaded || state.pendingPaths?.size) return
+    saveTitleSetting('beer_rr', value ? 'on' : 'off', 'Beer RR')
+    refreshSettingsViewPreservingFocus()
+    return
+  }
   const before = key === 'dlssInt8' ? selectedFrameGenProvider() : undefined
   Object.assign(state.config.launch, { [key]: value })
   if (before) {
@@ -192,7 +195,9 @@ export function syncSettingsCounts(): void {
     }
     if (id === state.settingsTab) {
       const repair = id === 'keybinds' && !state.bindingsState && !!state.bindingsError
-      reset.disabled = (!count && !repair) || (id === 'keybinds' && state.bindingsLoading)
+      const loading = id === 'graphics' && !state.settingsLoaded
+      reset.disabled = loading || (!count && !repair) || (id === 'keybinds' && state.bindingsLoading)
+      reset.textContent = loading ? t('Loading settings…') : t('Reset section')
     }
   }
   for (const row of document.querySelectorAll<HTMLElement>('#settings-content [data-row-key]')) {
@@ -245,7 +250,7 @@ function decorateRow(row: HTMLElement, key: string): void {
   const existing = cell.querySelector<HTMLButtonElement>('.revert-btn')
   if (existing) {
     // A disabled dependency can still have an explicit preference to clear.
-    if (key === 'ray_reconstruction' && state.config.launch.beerRr) return
+    if ((key === 'ray_reconstruction' || key === 'upscaler') && beerRrActive()) return
     if (key !== 'frame_generator' || !state.hardwarePending) existing.disabled = false
     return
   }

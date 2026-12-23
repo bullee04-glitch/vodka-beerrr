@@ -110,6 +110,7 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
         } else {
             s.menu.open = true;
             s.menu.swallow = None;
+            s.menu.sampled = None;
             pointer::set_open(true);
             view::refresh(s, now, true);
         }

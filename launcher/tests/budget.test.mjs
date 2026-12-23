@@ -13,6 +13,29 @@ registerHooks({
   },
 })
 const { evaluateConfigFit, fitHardware, fitSignature, trimEdits, presetAdvice, int8Advice, suggestInt8 } = await import('../src/budget.ts')
+
+test('the saved Beer RR switch budgets the same DLSS and RR as the launcher switch', () => {
+  const hw = { gpu: 'GeForce RTX 3070', vendorId: 0x10de, arch: 'ampere', vramBytes: 8 * 2 ** 30 }
+  const saved = { ray_reconstruction: 'off' }
+  const fit = evaluateConfigFit(hw, config({ beerRr: false }), { ...saved, beer_rr: 'on' })
+  assert.deepEqual(fit, evaluateConfigFit(hw, config({ beerRr: true }), saved))
+  assert.ok(fit.segments.some(segment => segment.id === 'ray_reconstruction'))
+  assert.ok(!fit.trim_actions.some(action => action.key === 'ray_reconstruction'))
+})
+
+test('an ineligible Beer RR request does not change the VRAM estimate or signature', () => {
+  const rtx = { ...ampere, gpu: 'GeForce RTX 3070', os: 'Windows 11' }
+  for (const [hw, cfg, upscaler] of [
+    [rtx, config(), 'fsr'],
+    [{ ...rtx, gpu: 'GeForce GTX 1660', arch: 'turing' }, config(), 'default'],
+    [rtx, { ...config(), linux: { pins: {} } }, 'default'],
+  ]) {
+    const saved = { upscaler, ray_reconstruction: 'off' }
+    const requested = { ...saved, beer_rr: 'on' }
+    assert.deepEqual(evaluateConfigFit(hw, cfg, requested), evaluateConfigFit(hw, cfg, saved))
+    assert.equal(fitSignature(hw, cfg, requested), fitSignature(hw, cfg, saved))
+  }
+})
 const cases = JSON.parse(readFileSync(new URL('budget-cases.json', import.meta.url)))
 const config = (launch = {}) => ({
   launch: { console: 'series-s', resolution: 'default', dlssPreset: 'default', dlssInt8: 'off', ...launch },

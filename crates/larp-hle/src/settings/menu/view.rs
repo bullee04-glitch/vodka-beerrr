@@ -9,6 +9,7 @@ use larp_overlay::{KeyHint, settings::{Control, Info, Row, Setting, Tag}};
 pub(super) fn refresh(s: &mut State, now: Instant, mut dirty: bool) {
     let generation = overlay::advisor::generation();
     if s.menu.sampled.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(500)) {
+        dirty |= s.reload_saved();
         let stats = overlay::settings_stats();
         dirty |= stats != s.menu.stats;
         s.menu.stats = stats;

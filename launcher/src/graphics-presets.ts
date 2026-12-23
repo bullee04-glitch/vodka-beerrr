@@ -1,6 +1,6 @@
 import { t } from './i18n'
 import { flushSettingWrites, forkDefaultProfile, saveConfig } from './persistence'
-import { dlssFgStackState, isNvidiaGpu, settingValue } from './render'
+import { beerRrActive, dlssFgStackState, isNvidiaGpu, settingValue } from './render'
 import { state } from './state'
 import type { LaunchOptions, Values } from './types'
 import { views } from './views'
@@ -94,7 +94,7 @@ export function consoleProfileEdit(id: string): GraphicsPreset {
     ray_reconstruction: nvidia ? 'on' : 'default',
     reflex: nvidia ? 'boost' : 'default',
   }
-  if (state.config.launch.beerRr) delete settings.ray_reconstruction
+  if (beerRrActive()) delete settings.ray_reconstruction
   if (!pro) {
     for (const [key, value] of Object.entries(settings)) {
       if (settingValue(key) !== value) delete settings[key]
@@ -107,7 +107,7 @@ export function consoleProfileEdit(id: string): GraphicsPreset {
 export function presetOverrides() {
   const pins = state.config.linux?.pins
   const overrides: string[] = (['upscaler', 'upscaler_mode', 'frame_generation'] as const).filter(key => pins?.[key])
-  if (state.config.launch.beerRr) overrides.push('upscaler', 'ray_reconstruction')
+  if (beerRrActive()) overrides.push('upscaler', 'ray_reconstruction')
   return overrides
 }
 
@@ -163,13 +163,16 @@ export function applyPreset({ launch, settings }: GraphicsPreset, label?: string
 }
 
 export function applyPresetSettings(settings: Values, label?: string): Promise<void> {
-  if (!Object.keys(settings).length) return Promise.resolve()
+  const beerRrActiveAtStart = beerRrActive()
+  let changed = false
   for (const [key, value] of Object.entries(settings)) {
+    if ((key === 'upscaler' || key === 'ray_reconstruction') && beerRrActiveAtStart) continue
     state.pendingSettingWrites[key] = value
     if (value === 'default') delete state.values[key]
     else state.values[key] = value
+    changed = true
   }
-  return flushSettingWrites(label)
+  return changed ? flushSettingWrites(label) : Promise.resolve()
 }
 
 let historyEntry: { profile: string; dataDir: string; id?: string; undo?: GraphicsPreset } | undefined

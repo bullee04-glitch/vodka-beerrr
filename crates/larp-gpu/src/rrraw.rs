@@ -11,7 +11,8 @@ pub(crate) mod layers;
 pub mod state;
 
 pub use state::{
-    ArmReport, TitleMode, arm, arm_status_line, armed, beer_boot, frame_token, issue_token, preparing, requested, wanted,
+    ArmReport, TitleMode, arm, arm_status_line, armed, ask_beer_from_settings, beer_asked_by_settings, beer_boot,
+    frame_token, issue_token, preparing, requested, wanted,
 };
 
 use crate::descriptor::View;

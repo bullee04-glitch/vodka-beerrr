@@ -26,7 +26,8 @@ function fixture() {
     bindingsRevision: 0, bindingsState: { keys: {} }, bindingsSource: { path: 'A/bindings.ini' },
     bindingsLoading: false, capturingBind: null, bindingsReloads: 0,
     document: {}, getLanguage: () => 'en', settingValue: () => '', t: key => 'translated ' + key, tx: key => key, listSeparator: () => ', ', esc: String, backendText: String,
-    el() {}, renderNotice() {}, updateSetupBadge() {}, updateSystemBadge() {}, flushPendingWrites() {}, saveConfig() {},
+    el() {}, renderNotice() {}, updateSetupBadge() {}, updateSystemBadge() {}, flushPendingWrites() {},
+    saveConfig(_label, edit) { if (edit?.key === 'dataDir') state.config.paths.dataDir = edit.value },
     refreshSettings() {}, refreshReady() {}, updateChrome() { state.refreshedChrome = true }, renderPane() { state.html = state.renderSaves() },
     refreshBindings() { state.bindingsReloads++ },
     open: async () => state.pick,
@@ -102,8 +103,14 @@ test('validation finishing on Saves replaces the destination immediately and rej
   const stale = s.refreshSaveSources()
   const [validation, oldScan] = s.requests
   const save = Promise.withResolvers()
-  s.saveConfig = () => save.promise
+  s.saveConfig = async (_label, edit) => {
+    await save.promise
+    s.config.paths.dataDir = edit.value
+  }
   validation.resolve()
+  await tick()
+  assert.match(s.html, /data-destination="A"/)
+  save.resolve()
   await tick()
   assert.match(s.html, /data-action="saves-open" data-destination="B" title="B"/)
   assert.doesNotMatch(s.html, /data-action="saves-import"/)
@@ -117,7 +124,6 @@ test('validation finishing on Saves replaces the destination immediately and rej
   assert.match(s.html, /data-destination="B"/)
   await s.runAction('saves-import', { dataset: { source: 'source', destination: 'A' } })
   assert.equal(s.requests.length, 3)
-  save.resolve()
   await change
 })
 

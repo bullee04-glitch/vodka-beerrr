@@ -768,7 +768,8 @@ fn make_views(
     // A typeless InColor needs its typed format for a valid view.
     // SAFETY: live resource, if any.
     let color_format = color.and_then(|t| sanitize_color_format(unsafe { t.GetDesc() }.Format));
-    table.srv(5, color, color_format.unwrap_or_else(|| own(color, FORMAT)));    for (i, mask) in (6..).zip(masks) {
+    table.srv(5, color, color_format.unwrap_or_else(|| own(color, FORMAT)));
+    for (i, mask) in (6..).zip(masks) {
         let (resource, format) = mask.as_ref().map_or((None, REACTIVE_FORMAT), |(r, f)| (Some(r), *f));
         table.srv(i, resource, format);
     }
@@ -963,6 +964,10 @@ pub(super) fn record_mask(
     let color_desc = color.map(|t| unsafe { t.GetDesc() });
     let color_format = color_desc.and_then(|desc| sanitize_color_format(desc.Format));
     let color_target = color_format.and_then(|format| mask_color(&host.device, render, format));
+    // A mask-only run always writes the sanitized colour: with no target for
+    // it (an unsupported InColor format or a failed allocation) the run is
+    // skipped and the evaluate keeps the title's own mask and colour.
+    let Some(color_target) = color_target else { return none };
     let mask = outputs.reactive.as_ref().filter(|_| masks.iter().any(Option::is_some));
     for register in 0..4 {
         table.srv(register, None, DXGI_FORMAT_UNKNOWN);
@@ -981,19 +986,17 @@ pub(super) fn record_mask(
     }
     table.uav(5, None, super::water::DEPTH);
     table.uav(6, None, super::water::SURFACE);
-    table.uav(7, color_target.as_ref(), color_format.unwrap_or(FORMAT));
+    table.uav(7, Some(&color_target), color_format.unwrap_or(FORMAT));
     for (texture, _) in masks.iter().flatten() {
         list.keep(texture);
     }
     let has = Has { reactive: mask.is_some(), masks: masks.each_ref().map(Option::is_some), mask_only: true, ..Has::default() };
     let mut writes: SmallVec<[&ID3D12Resource; 2]> = SmallVec::new();
     writes.extend(mask);
-    if let Some(color) = &color_target {
-        writes.push(color);
-    }
+    writes.push(&color_target);
     run(list, (&made.root, &made.pso), &table, &constants(render, None, has), &writes);
     drop(writes);
-    (mask.cloned(), color_target)
+    (mask.cloned(), Some(color_target))
 }
 
 #[cfg(test)]

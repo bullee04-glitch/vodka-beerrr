@@ -3,6 +3,9 @@ import type { Definition, SettingsTab } from '../../types'
 
 export type Section = { id: SettingsTab; label: string; keys: string[] }
 
+/** Edited in the in-game F10 menu only; the launcher has its own Beer RR toggle. */
+export const f10Only = new Set(['beer_rr'])
+
 export const parents: Partial<Record<SettingsTab, SettingsTab>> = {
   keybinds: 'controls', experimental: 'advanced', version: 'launcher',
 }
@@ -56,7 +59,7 @@ export function settingsSections(definitions: Iterable<Definition>, overrides: r
   })
   return [...sections,
     { id: 'keybinds', label: 'Key bindings', keys: keybindGroups.flatMap(group => group.actions.map(action => action.key)) },
-    { id: 'experimental', label: 'Engine overrides', keys: [...definitions].filter(def => def.advanced).map(def => def.key) },
+    { id: 'experimental', label: 'Engine overrides', keys: [...definitions].filter(def => def.advanced && !f10Only.has(def.key)).map(def => def.key) },
     { id: 'version', label: 'Version', keys: [] },
   ]
 }

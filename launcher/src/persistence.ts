@@ -2,7 +2,7 @@ import { segmentedTitleControls, titleSwitchOff } from './controls'
 import { flashSaved, setNotice, updateSyncPill } from './feedback'
 import { t } from './i18n'
 import { settingCopy } from './pages/settings/copy'
-import { el, formatChoiceLabel, frameGenerationOptions, isLaunchModified, settingValue } from './render'
+import { beerRrActive, el, formatChoiceLabel, frameGenerationOptions, isLaunchModified, settingValue } from './render'
 import { vendor } from './runtimePlan'
 import { state } from './state'
 import type { LaunchOptions, LinuxOptions, Values } from './types'
@@ -23,7 +23,11 @@ function reportSaveFailure(error: unknown, retry?: () => Promise<void>): void {
   if (!hasStatus || !retry) setNotice(error, true)
 }
 
-type ConfigEdit = { key: 'cacheDir' | 'larpExe' | 'gameDir', value: string, gameFile?: string } | { key: 'linux', value: LinuxOptions } | { key: 'rememberWindowState', value: boolean }
+type ConfigEdit = { key: 'cacheDir' | 'larpExe' | 'gameDir', value: string, gameFile?: string }
+  | { key: 'dataDir', value: string, previous: string }
+  | { key: 'beerRr', value: false }
+  | { key: 'linux', value: LinuxOptions }
+  | { key: 'rememberWindowState', value: boolean }
 
 function forkDefaultProfile(): void {
   const names = Object.keys(state.config.profiles).map(name => name.toLowerCase())
@@ -64,10 +68,18 @@ function saveConfig(flashLabel?: string, edit?: ConfigEdit, retryEdit?: () => Pr
     snapshot.paths.cacheDir = state.config.paths.cacheDir
     snapshot.paths.larpExe = state.config.paths.larpExe
     snapshot.paths.gameDir = state.config.paths.gameDir
+    snapshot.paths.dataDir = state.config.paths.dataDir
+    if (snapshot.launch && state.config.launch?.beerRr !== undefined) snapshot.launch.beerRr = state.config.launch.beerRr
     if (state.config.linux) snapshot.linux = structuredClone(state.config.linux)
     snapshot.rememberWindowState = state.config.rememberWindowState
     if (edit?.key === 'rememberWindowState') snapshot.rememberWindowState = edit.value
     else if (edit?.key === 'linux') snapshot.linux = edit.value
+    else if (edit?.key === 'beerRr') snapshot.launch.beerRr = false
+    else if (edit?.key === 'dataDir') {
+      if (state.config.paths.dataDir !== edit.previous) return
+      snapshot.paths.dataDir = edit.value
+      snapshot.launch.beerRr = false
+    }
     else if (edit) {
       snapshot.paths[edit.key] = edit.value
       if (edit.key === 'gameDir' && snapshot.linux) {
@@ -78,6 +90,18 @@ function saveConfig(flashLabel?: string, edit?: ConfigEdit, retryEdit?: () => Pr
     await invoke<void>('save_config', { config: snapshot })
     if (edit?.key === 'rememberWindowState') state.config.rememberWindowState = edit.value
     else if (edit?.key === 'linux') state.config.linux = snapshot.linux
+    else if (edit?.key === 'beerRr') state.config.launch.beerRr = false
+    else if (edit?.key === 'dataDir') {
+      state.config.paths = { ...state.config.paths, dataDir: edit.value }
+      state.config.launch.beerRr = false
+      state.settingsRequest++
+      state.settingsLoaded = false
+      window.clearTimeout(state.settingFlushTimer)
+      state.settingFlushTimer = undefined
+      state.pendingSettingWrites = {}
+      state.vramObserved = undefined
+      state.values = {}
+    }
     else if (edit) {
       state.config.paths[edit.key] = edit.value
       if (edit.key === 'gameDir' && snapshot.linux) state.config.linux = snapshot.linux
@@ -118,32 +142,53 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
   state.savingCount++
   const request = ++state.settingsRequest
   updateSyncPill()
-  const dataDir = state.config.paths.dataDir
+  const target = state.config.paths
+  const dataDir = target.dataDir
+  const configWrites = state.pendingPaths?.size ? state.configQueue : undefined
+  const currentFolder = () => target === state.config.paths && dataDir === state.config.paths.dataDir
+  const retireLegacyBeerRr = async (): Promise<void> => {
+    if (currentFolder() && state.config.launch.beerRr) {
+      await saveConfig(undefined, { key: 'beerRr', value: false }, async () => {
+        if (!state.pendingPaths?.size) await retireLegacyBeerRr().catch(() => undefined)
+      })
+    }
+  }
+  let iniSaved = false
   const write = state.settingsQueue.then(async () => {
-    if (state.config.activeProfile === 'Default' && Object.values(batch).some(value => value !== 'default')) {
+    if (configWrites) await configWrites
+    if (!currentFolder()) return
+    if (state.config.activeProfile === 'Default' && Object.entries(batch).some(([key, value]) => key !== 'beer_rr' && value !== 'default')) {
       forkDefaultProfile()
       await saveConfig()
     }
-    return invoke<Values>('save_settings', { dataDir, changes: batch })
+    if (!currentFolder()) return
+    const result = await invoke<Values>('save_settings', { dataDir, changes: batch })
+    iniSaved = true
+    // Recover if the startup migration could not retire the legacy flag.
+    if (batch.beer_rr !== undefined) await retireLegacyBeerRr()
+    return result
   })
   let failed = false
   state.settingsQueue = write
     .then(result => {
-      if (request !== state.settingsRequest) return
+      if (!result || !currentFolder() || request !== state.settingsRequest) return
       state.values = result
       state.runtimeAuto?.changed()
       if (flashLabel) flashSaved(t('Saved · {0}', t(flashLabel)))
     })
     .catch(error => {
+      if (!currentFolder()) return
       failed = true
       // Never offer an older batch over an edit that has already superseded it.
-      const retry = request !== state.settingsRequest ? undefined : async () => {
-        if (dataDir !== state.config.paths.dataDir || Object.keys(state.pendingSettingWrites).length) return
-        state.pendingSettingWrites = { ...batch }
-        await flushSettingWrites(flashLabel ?? t('Settings'))
-        views.refreshSettingsViewPreservingFocus()
+      if (!iniSaved) {
+        const retry = request !== state.settingsRequest ? undefined : async () => {
+          if (!currentFolder() || state.pendingPaths?.size || Object.keys(state.pendingSettingWrites).length) return
+          state.pendingSettingWrites = { ...batch }
+          await flushSettingWrites(flashLabel ?? t('Settings'))
+          views.refreshSettingsViewPreservingFocus()
+        }
+        reportSaveFailure(error, retry)
       }
-      reportSaveFailure(error, retry)
     })
     .finally(() => {
       state.savingCount = Math.max(0, state.savingCount - 1)
@@ -155,8 +200,7 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
 
 function saveTitleSetting(key: string, nextValue: string, label?: string, debounceMs = 0): void {
   if (state.config?.linux && Object.hasOwn(state.config.linux.pins, key)) return
-  // Beer RR fixes Ray Reconstruction on; every writer keeps the saved choice.
-  if (key === 'ray_reconstruction' && state.config?.launch.beerRr) return
+  if ((key === 'ray_reconstruction' || key === 'upscaler') && beerRrActive()) return
   state.settingsRequest++ // Invalidate older reads and writes even while this edit is debounced.
   if (nextValue === 'default') delete state.values[key]
   else state.values[key] = nextValue
@@ -199,14 +243,15 @@ function scheduleColorSave(): void {
 async function refreshSettings(report = false): Promise<void> {
   if (state.savingCount > 0 || Object.keys(state.pendingSettingWrites).length > 0 || !state.config.paths.dataDir) return
   const request = ++state.settingsRequest
+  const dataDir = state.config.paths.dataDir
   try {
-    const args = { dataDir: state.config.paths.dataDir }
+    const args = { dataDir }
     const [snapshot, observed] = await Promise.all([
       invoke<Values>('load_settings', args),
       state.process?.active && state.process.kind === 'play' ? state.vramObserved
         : invoke<import('./budget').VramObserved | null>('load_vram_observed', args).catch(() => null),
     ])
-    if (request !== state.settingsRequest) return
+    if (dataDir !== state.config.paths.dataDir || request !== state.settingsRequest) return
     const changed = !state.settingsLoaded || JSON.stringify(snapshot) !== JSON.stringify(state.values)
       || JSON.stringify(observed ?? undefined) !== JSON.stringify(state.vramObserved)
     state.vramObserved = observed ?? undefined
@@ -219,7 +264,7 @@ async function refreshSettings(report = false): Promise<void> {
     }
     if (report) setNotice(t('Reloaded settings.ini from disk.'))
   } catch (error) {
-    if (report && request === state.settingsRequest) setNotice(error, true)
+    if (report && dataDir === state.config.paths.dataDir && request === state.settingsRequest) setNotice(error, true)
   }
 }
 
